@@ -5,7 +5,7 @@
 # catalog, and writes OUT/upload.txt: each file's path and content type, for
 # the release's upload step (this script uploads nothing).
 #   OUT/site/std/<name>@<version>/index.html, std/<name>/index.html,
-#   index.html, catalog.json, search/index.json
+#   index.html, catalog.json, search/ (the search index, hashed .js names)
 # CATALOG (default https://pkg.xolang.org/catalog.json) names another
 # catalog, a file or "" for none.
 set -eu
@@ -25,7 +25,7 @@ n=$(find "$out/site/std" -path "*@$v/index.html" | wc -l | tr -d ' ')
 (cd "$out/site" && find . -type f | sed 's|^\./||' | sort | while read -r f; do
   case $f in
     *.html) t="text/html; charset=utf-8" ;;
-    *.json) t="application/json" ;;
+    *.json|search/*.js) t="application/json" ;;
     *) t="application/octet-stream" ;;
   esac
   printf '%s\t%s\n' "$f" "$t"

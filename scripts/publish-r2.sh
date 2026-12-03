@@ -15,7 +15,8 @@
 #   PUBLISH_LISTING  a list-objects-v2 [key, etag] listing to compare against
 #                 instead of asking the bucket
 #
-# Order: every page first, then search/index.json, index.html and last
+# Order: every page first (the search index's files among them), then
+# index.html, which names the search index's base file, and last
 # catalog.json. The next build reads the published catalog.json to know
 # what is already built, so it must never name a page that is not there yet.
 set -eu
@@ -39,6 +40,7 @@ fi
 
 ctype() {
   case $1 in
+    search/*.js) echo "application/json" ;;
     *.html) echo "text/html; charset=utf-8" ;;
     *.json) echo "application/json" ;;
     *.css) echo "text/css; charset=utf-8" ;;
@@ -52,8 +54,13 @@ ctype() {
 # every file is cached briefly: a version's pages are rebuilt whenever the
 # renderer changes (the std pages on every --std run), and a day-long cache
 # kept the old pages live for a day after the 2026-11-11 restyle
+# except the search index's files (task #1219), named by their content's
+# hash: never rewritten, cached for a year
 cache() {
-  echo "public, max-age=300"
+  case $1 in
+    search/*.js) echo "public, max-age=31536000, immutable" ;;
+    *) echo "public, max-age=300" ;;
+  esac
 }
 
 n=0
@@ -68,7 +75,7 @@ put() {
   n=$((n + 1))
 }
 
-last="search/index.json index.html catalog.json"
+last="index.html catalog.json"
 list=$(cd "$site" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
 # one name per line (a here-document keeps the loop in this shell, so its
 # exit and the count apply); any name outside the site's characters stops
@@ -101,6 +108,26 @@ if [ "${PUBLISH_ALL:-0}" != 1 ] && [ -n "$pages" ]; then
   fi
 fi
 skipped=$((total - $(printf '%s\n' "$pages" | grep -c . || true)))
+# the search index's files (tens of thousands, task #1219) go first in one
+# aws s3 cp of a staging tree of hard links: one process with 64 requests
+# in flight, where a put-object process each would take an hour. They all
+# have the same type and cache, and nothing names them before index.html.
+if [ "${DRY_RUN:-0}" != 1 ] && [ "${PUBLISH_JOBS:-16}" -gt 1 ] && printf '%s\n' "$pages" | grep -q '^search/.*\.js$'; then
+  stage=$(mktemp -d)
+  cfg=$(mktemp)
+  trap 'rm -rf "$stage" "$cfg"' EXIT
+  printf '[default]\ns3 =\n  max_concurrent_requests = 64\n' > "$cfg"
+  printf '%s\n' "$pages" | grep '^search/.*\.js$' | while IFS= read -r f; do
+    mkdir -p "$stage/$(dirname "$f")"
+    ln "$site/$f" "$stage/$f" 2>/dev/null || cp "$site/$f" "$stage/$f"
+  done
+  ns=$(printf '%s\n' "$pages" | grep -c '^search/.*\.js$')
+  AWS_CONFIG_FILE=$cfg aws s3 cp "$stage/search" "s3://$bucket/search" --recursive --only-show-errors \
+    --endpoint-url "$R2_ENDPOINT" --content-type application/json \
+    --cache-control "public, max-age=31536000, immutable"
+  pages=$(printf '%s\n' "$pages" | grep -v '^search/.*\.js$' || true)
+  n=$ns
+fi
 if [ "${DRY_RUN:-0}" = 1 ] || [ "${PUBLISH_JOBS:-16}" -le 1 ]; then
   while IFS= read -r f; do
     [ -n "$f" ] && put "$f"
@@ -115,14 +142,16 @@ elif [ -n "$pages" ]; then
   printf '%s\n' "$pages" | PUBLISH_SITE=$site PUBLISH_BUCKET=$bucket \
     xargs -P "${PUBLISH_JOBS:-16}" -n 1 sh -c '
       f=$1
+      c="public, max-age=300"
       case $f in
+        search/*.js) t="application/json" c="public, max-age=31536000, immutable" ;;
         *.html) t="text/html; charset=utf-8" ;; *.json) t="application/json" ;;
         *.css) t="text/css; charset=utf-8" ;; *.js) t="text/javascript; charset=utf-8" ;;
         *.svg) t="image/svg+xml" ;; *.txt) t="text/plain; charset=utf-8" ;; *) t="application/octet-stream" ;;
       esac
       aws s3api put-object --endpoint-url "$R2_ENDPOINT" --bucket "$PUBLISH_BUCKET" --key "$f" \
-        --body "$PUBLISH_SITE/$f" --content-type "$t" --cache-control "public, max-age=300" > /dev/null || exit 255' _
-  n=$(printf '%s\n' "$pages" | wc -l | tr -d ' ')
+        --body "$PUBLISH_SITE/$f" --content-type "$t" --cache-control "$c" > /dev/null || exit 255' _
+  n=$((n + $(printf '%s\n' "$pages" | wc -l | tr -d ' ')))
 fi
 for f in $last; do
   [ -f "$site/$f" ] && put "$f"

@@ -17,8 +17,10 @@ and ETag) and `scripts/changed.py` drops every page whose MD5 equals its
 object's ETag. `put-object` stores an object in one part, and R2, like
 S3, gives such an object its MD5 in hex as the ETag, so equal means the
 bucket already has those bytes. A multipart ETag (with a `-`) never
-matches, so such a file is sent again. `search/index.json`, `index.html`
-and `catalog.json` are always sent, last, as before.
+matches, so such a file is sent again. `index.html` and `catalog.json`
+are always sent, last, as before. (Until task #1219, 2026-12-03,
+`search/index.json` was a third; the search index is now files named by
+their content hash, which go with the pages and only when new.)
 
 `PUBLISH_ALL=1` sends every page (a bucket whose ETags are not to be
 trusted). A listing that is not JSON stops the publish before any put.

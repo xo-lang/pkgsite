@@ -28,7 +28,7 @@ def make(root, files):
 class PublishTest(unittest.TestCase):
     def test_order_and_headers(self):
         with tempfile.TemporaryDirectory() as d:
-            make(d, ["catalog.json", "index.html", "search/index.json",
+            make(d, ["catalog.json", "index.html", "search/base.0123456789abcdef.js", "search/p/acc.0123456789ab.js",
                      "example.com/m@v1.0.0/index.html", "example.com/m@v1.0.0/sub/index.html",
                      "example.com/m/index.html", "example.com/m/versions.html",
                      "std/charset@0.46.0/index.html"])
@@ -36,14 +36,18 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             puts = [l.split("\t") for l in r.stdout.splitlines() if l.startswith("put ")]
             keys = [p[0][4:] for p in puts]
-            self.assertEqual(keys[-3:], ["search/index.json", "index.html", "catalog.json"])
-            self.assertEqual(len(keys), 8)
+            self.assertEqual(keys[-2:], ["index.html", "catalog.json"])
+            self.assertEqual(len(keys), 9)
+            self.assertLess(keys.index("search/base.0123456789abcdef.js"), keys.index("index.html"))
             h = {p[0][4:]: (p[1], p[2]) for p in puts}
             self.assertEqual(h["example.com/m@v1.0.0/index.html"], ("text/html; charset=utf-8", "public, max-age=300"))
             self.assertEqual(h["std/charset@0.46.0/index.html"][1], "public, max-age=300")
             self.assertEqual(h["example.com/m/versions.html"][1], "public, max-age=300")
             self.assertEqual(h["catalog.json"], ("application/json", "public, max-age=300"))
-            self.assertIn("8 file(s) to xo-pkgsite", r.stdout)
+            # the search index's files are named by their hash (#1219)
+            for k in ("search/base.0123456789abcdef.js", "search/p/acc.0123456789ab.js"):
+                self.assertEqual(h[k], ("application/json", "public, max-age=31536000, immutable"))
+            self.assertIn("9 file(s) to xo-pkgsite", r.stdout)
 
     def test_refuses_odd_names_and_non_sites(self):
         with tempfile.TemporaryDirectory() as d:
@@ -70,6 +74,21 @@ class PublishTest(unittest.TestCase):
 FAKE_AWS = """#!/bin/sh
 # records each put-object as KEY<TAB>CONTENT-TYPE<TAB>CACHE; fails for $FAIL_KEY;
 # list-objects-v2 prints $FAKE_LISTING (else an empty bucket's null)
+if [ "$1" = s3 ] && [ "$2" = cp ]; then
+  # s3 cp SRC s3://BUCKET/PREFIX --recursive ...: a row per file under SRC
+  src=$3 dst=${4#s3://*/} ct="" cc=""
+  shift 4
+  while [ $# -gt 0 ]; do
+    case $1 in --content-type) ct=$2; shift ;; --cache-control) cc=$2; shift ;; esac
+    shift
+  done
+  echo "cp $dst" >> "$AWS_LOG.calls"
+  (cd "$src" && find . -type f | sed 's|^\./||' | sort) | while IFS= read -r f; do
+    [ -n "$FAIL_KEY" ] && [ "$dst/$f" = "$FAIL_KEY" ] && exit 1
+    printf '%s\\t%s\\t%s\\n' "$dst/$f" "$ct" "$cc" >> "$AWS_LOG"
+  done || exit 1
+  exit 0
+fi
 if [ "$2" = list-objects-v2 ]; then
   echo list >> "$AWS_LOG.calls"
   if [ -n "$FAKE_LISTING" ]; then cat "$FAKE_LISTING"; else echo null; fi
@@ -87,10 +106,10 @@ printf '%s\\t%s\\t%s\\n' "$key" "$ct" "$cc" >> "$AWS_LOG"
 
 class ParallelPublishTest(unittest.TestCase):
     """The real upload path (no DRY_RUN) with a fake aws: pages go
-    PUBLISH_JOBS at a time, every one before the last three files, and a
+    PUBLISH_JOBS at a time, every one before the last two files, and a
     failed page stops the publish before catalog.json."""
 
-    FILES = ["catalog.json", "index.html", "search/index.json", "_doc/example.com/m/@v/v1.0.0.json"] + [
+    FILES = ["catalog.json", "index.html", "search/base.0123456789abcdef.js", "search/x/0123456789ab/g/abc.0.js", "search/p/ab.0123456789ab.js", "_doc/example.com/m/@v/v1.0.0.json"] + [
         "example.com/m@v1.%d.0/index.html" % i for i in range(40)]
 
     def publish(self, d, fail="", **env):
@@ -111,17 +130,31 @@ class ParallelPublishTest(unittest.TestCase):
                 rows = [l.rstrip("\n").split("\t") for l in f]
         return r, rows
 
-    def test_all_pages_then_the_last_three(self):
+    def test_all_pages_then_the_last_two(self):
         with tempfile.TemporaryDirectory() as d:
             r, rows = self.publish(d)
             self.assertEqual(r.returncode, 0, r.stderr)
             keys = [k for k, _, _ in rows]
             self.assertEqual(sorted(keys), sorted(self.FILES))
-            self.assertEqual(keys[-3:], ["search/index.json", "index.html", "catalog.json"])
+            self.assertEqual(keys[-2:], ["index.html", "catalog.json"])
             h = {k: (t, c) for k, t, c in rows}
             self.assertEqual(h["example.com/m@v1.7.0/index.html"], ("text/html; charset=utf-8", "public, max-age=300"))
             self.assertEqual(h["_doc/example.com/m/@v/v1.0.0.json"][0], "application/json")
+            for k in ("search/x/0123456789ab/g/abc.0.js", "search/p/ab.0123456789ab.js", "search/base.0123456789abcdef.js"):
+                self.assertEqual(h[k], ("application/json", "public, max-age=31536000, immutable"))
+            # the search files go in one aws s3 cp, not a put each
+            with open(os.path.join(d, "log.calls")) as f:
+                self.assertEqual(f.read().split("\n").count("cp search"), 1)
+            self.assertLess(keys.index("search/base.0123456789abcdef.js"), keys.index("index.html"))
             self.assertIn("%d file(s) to xo-pkgsite" % len(self.FILES), r.stdout)
+
+    def test_a_failed_search_file_stops_before_the_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, rows = self.publish(d, fail="search/x/0123456789ab/g/abc.0.js")
+            self.assertNotEqual(r.returncode, 0)
+            keys = [k for k, _, _ in rows]
+            self.assertNotIn("index.html", keys)
+            self.assertNotIn("catalog.json", keys)
 
     def test_a_failed_page_stops_before_the_catalog(self):
         with tempfile.TemporaryDirectory() as d:
@@ -162,7 +195,7 @@ class ChangedOnlyTest(unittest.TestCase):
         sent = sorted(k for k in keys if k.startswith("example.com/"))
         self.assertEqual(sent, sorted("example.com/m@v1.%d.0/index.html" % i for i in range(30, 40)))
         self.assertIn("_doc/example.com/m/@v/v1.0.0.json", keys)
-        self.assertEqual(keys[-3:], ["search/index.json", "index.html", "catalog.json"])
+        self.assertEqual(keys[-2:], ["index.html", "catalog.json"])
         self.assertIn("30 page(s) unchanged", r.stdout)
 
     def test_publish_all_skips_the_listing(self):
@@ -171,14 +204,15 @@ class ChangedOnlyTest(unittest.TestCase):
         r, rows_ = self.p.publish(self.d, FAKE_LISTING=self.listing(rows), PUBLISH_ALL="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(rows_), len(ParallelPublishTest.FILES))
-        self.assertFalse(os.path.exists(os.path.join(self.d, "log.calls")))
+        with open(os.path.join(self.d, "log.calls")) as f:
+            self.assertNotIn("list", f.read().split("\n"))
 
     def test_nothing_changed(self):
         x = hashlib.md5(b"x").hexdigest()
         rows = [[k, '"%s"' % x] for k in ParallelPublishTest.FILES]
         r, rows_ = self.p.publish(self.d, FAKE_LISTING=self.listing(rows))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([k for k, _, _ in rows_], ["search/index.json", "index.html", "catalog.json"])
+        self.assertEqual([k for k, _, _ in rows_], ["index.html", "catalog.json"])
 
     def test_a_bad_listing_stops_before_any_upload(self):
         path = os.path.join(self.d, "listing.json")

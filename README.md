@@ -100,10 +100,16 @@ exists and no page repeats an id; width.mjs reports any page wider than a
     /std/<name>@<xo version>/index.html
     /_doc/<module>/@v/<version>.json        the version's doc record (stage a)
     /catalog.json
-    /search/index.json                      the search index; the home page fetches it only
-                                            when search is used (focus, typing, /, ?q=)
+    /search/base.HASH.js                    the search index's base (packages, file names);
+                                            the home page fetches it only when search is
+                                            used (focus, typing, /, ?q=)
+    /search/{p,q}/KEY.HASH.js, x/H/...  shards a query fetches (builder/search.py);
+                                            named by content hash, cached for a year
 
 Symbols are anchored by their exact name (`#Client.get`).
+
+The search index layout is decision
+[0003](decisions/0003-sharded-search-index.md).
 
 ## Running it locally
 
