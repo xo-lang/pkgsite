@@ -479,7 +479,11 @@ def build_std(tool, site, catalog):
 
 # The index's search box: hidden until the script runs, so with scripts
 # off the page is the full list. The script reads search/index.json and
-# ranks a package's name over its symbols' names over its summary.
+# ranks a package's name over its symbols' names over its summary. It
+# fetches the index only when search is used (the box's focus, typing,
+# `/`, or a ?q= link), never on a plain page load: the index is over 20 MB,
+# and fetched on every load it held the page's header links in the
+# owner's Chrome (task #1217).
 SEARCH_BOX = (
     "<div class=\"search\" id=\"search\" hidden><input id=\"q\" type=\"search\" autocomplete=\"off\" spellcheck=\"false\" "
     "placeholder=\"Search packages and symbols\" aria-label=\"Search packages and symbols\">"
@@ -488,7 +492,11 @@ SEARCH_BOX = (
 
 SEARCH_SCRIPT = """<script>
 (function(){
-var data=null,box,q,res,all;
+var data=null,loading=null,failed=false,box,q,res,all;
+function load(){
+  if(!loading){failed=false;loading=fetch("/search/index.json").then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();}).then(function(j){data=j.packages||[];show();},function(){loading=null;failed=true;show();});}
+  return loading;
+}
 function href(e){var rel=e.path===e.module?"":e.path.slice(e.module.length+1);return "/"+e.module+"@"+e.version+(rel?"/"+rel:"")+"/index.html";}
 function last(p){var i=p.lastIndexOf("/");return i<0?p:p.slice(i+1);}
 function rank(t0){
@@ -516,7 +524,8 @@ function rank(t0){
 function show(){
   var t=q.value.trim();
   res.textContent="";
-  if(!t||!data){res.hidden=true;all.hidden=false;return;}
+  if(!t){res.hidden=true;all.hidden=false;return;}
+  if(!data){all.hidden=true;res.hidden=false;var w=document.createElement("li");w.className="meta";w.textContent=failed?"The search index did not load; type again to retry.":"Loading the search index...";res.appendChild(w);return;}
   var rs=rank(t);all.hidden=true;res.hidden=false;
   if(!rs.length){var li=document.createElement("li");li.className="meta";li.textContent="No package or symbol matches.";res.appendChild(li);return;}
   rs.forEach(function(r){
@@ -532,8 +541,10 @@ function show(){
 document.addEventListener("DOMContentLoaded",function(){
   box=document.getElementById("search");q=document.getElementById("q");res=document.getElementById("results");all=document.getElementById("all");
   if(!box||!window.fetch)return;
-  var u=new URLSearchParams(location.search).get("q");if(u)q.value=u;fetch("/search/index.json").then(function(r){return r.json();}).then(function(j){data=j.packages||[];box.hidden=false;show();});
-  q.addEventListener("input",show);
+  box.hidden=false;
+  var u=new URLSearchParams(location.search).get("q");if(u){q.value=u;load();show();}
+  q.addEventListener("focus",load);
+  q.addEventListener("input",function(){load();show();});
   q.addEventListener("keydown",function(ev){if(ev.key==="Enter"){var a=res.querySelector("a");if(a){ev.preventDefault();location.href=a.href;}}else if(ev.key==="Escape"){q.value="";show();}});
   document.addEventListener("keydown",function(ev){if(ev.key==="/"&&document.activeElement!==q&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){var t=ev.target.tagName;if(t!=="INPUT"&&t!=="TEXTAREA"){ev.preventDefault();q.focus();}}});
 });

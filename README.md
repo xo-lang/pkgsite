@@ -99,7 +99,9 @@ exists and no page repeats an id; width.mjs reports any page wider than a
     /<module>/versions.html
     /std/<name>@<xo version>/index.html
     /_doc/<module>/@v/<version>.json        the version's doc record (stage a)
-    /catalog.json, /search/index.json
+    /catalog.json
+    /search/index.json                      the search index; the home page fetches it only
+                                            when search is used (focus, typing, /, ?q=)
 
 Symbols are anchored by their exact name (`#Client.get`).
 
