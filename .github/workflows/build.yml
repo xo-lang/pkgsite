@@ -69,11 +69,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Unit tests
-        run: python3 -E -s -m unittest discover -s tests -t .
+        # the tests drive build.py through failing builds on purpose (a fake
+        # aws/service/s3@v0.0.9 with no doc JSON, test_stages.py), and the
+        # ::warning:: it prints for them became the run's annotations, read
+        # as a real failed rebuild (task #1241, run 47143059962); workflow
+        # commands are off while the tests run
+        run: scripts/no-annotations.sh python3 -E -s -m unittest discover -s tests -t .
       - name: Install xo
         run: scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
       - name: Std summaries
-        run: XO_STD_DIR="$RUNNER_TEMP/xo/lib/xo/std" python3 -E -s -m unittest tests.test_std_summaries
+        run: XO_STD_DIR="$RUNNER_TEMP/xo/lib/xo/std" scripts/no-annotations.sh python3 -E -s -m unittest tests.test_std_summaries
       - name: Build
         id: build
         run: |
@@ -153,7 +158,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Unit tests
-        run: python3 -E -s -m unittest discover -s tests -t .
+        # the tests drive build.py through failing builds on purpose (a fake
+        # aws/service/s3@v0.0.9 with no doc JSON, test_stages.py), and the
+        # ::warning:: it prints for them became the run's annotations, read
+        # as a real failed rebuild (task #1241, run 47143059962); workflow
+        # commands are off while the tests run
+        run: scripts/no-annotations.sh python3 -E -s -m unittest discover -s tests -t .
       - name: Install xo
         if: ${{ inputs.stage == 'full' }}
         run: scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
