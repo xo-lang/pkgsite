@@ -49,6 +49,12 @@ p code,li code{background:var(--code);padding:1px 4px;border-radius:4px}
 .note{border:1px solid var(--line);border-radius:8px;padding:10px 14px}
 ul.idx{columns:2;padding-left:1.2em}
 ul.mods{list-style:none;padding:0}
+table.std{border-collapse:collapse;width:100%}
+table.std th{text-align:left;font-size:.9rem;color:var(--ink-2);border-bottom:1px solid var(--line);padding:4px 8px 4px 0}
+table.std td{padding:6px 8px 6px 0;border-bottom:1px solid var(--line);vertical-align:top}
+table.std td:first-child{white-space:nowrap}
+table.std tr.nested td:first-child{padding-left:1.4em}
+table.std td.st{font-size:.9rem;white-space:nowrap}
 ul.mods li{padding:6px 0;border-bottom:1px solid var(--line)}
 ul.mods .meta{display:block}
 .search{margin:1em 0}
@@ -194,12 +200,16 @@ def footer(source="", license_note="", generated="", notice=""):
     return "".join(out)
 
 
-def inline_code(text):
-    """text escaped, with `code` spans as <code>."""
+def inline_code(text, wrap_slash=False):
+    """text escaped, with `code` spans as <code>; with wrap_slash, a line
+    break allowed after each slash of the text (<wbr>)."""
+    def e(x):
+        x = esc(x)
+        return x.replace("/", "/<wbr>") if wrap_slash else x
     parts = text.split("`")
     if len(parts) % 2 == 0:
-        return esc(text)
-    return "".join(esc(x) if i % 2 == 0 else "<code>%s</code>" % esc(x) for i, x in enumerate(parts))
+        return e(text)
+    return "".join(e(x) if i % 2 == 0 else "<code>%s</code>" % e(x) for i, x in enumerate(parts))
 
 
 def generated_line(what, dated=False):
@@ -405,6 +415,35 @@ def versions_body(path, versions):
         "<li><a href=\"%s\">%s</a></li>" % (esc(href(path, v)), esc(v))
         for v in sorted(versions, key=paths.version_key, reverse=True))
     return "<h1>%s</h1><h2>Versions</h2><ul>%s</ul>" % (esc(path), items)
+
+
+# xolang.dev's std coverage table: a row per module, anchored mod-NAME
+COVERAGE = "https://xolang.dev/docs/std-coverage/#mod-"
+
+
+def std_table(std):
+    """The standard library in pkg.go.dev/std's format: a row per module,
+    sorted by path, a module under another one's path indented with its
+    last segment as the name; the first sentence of its doc, with a line
+    break allowed after each slash so a Go path wraps there on a phone
+    rather than mid-word; its status
+    (Proven, Solid, ...) linking to its row of xolang.dev's coverage
+    table (task #2382)."""
+    mods = sorted(std.get("modules", []), key=lambda m: m["path"])
+    have = {m["path"] for m in mods}
+    rows = []
+    for m in mods:
+        path = m["path"]
+        parent = path.rsplit("/", 1)[0]
+        nested = parent != "std" and parent in have
+        name = path.rsplit("/", 1)[1] if nested else path[len("std/"):] if path.startswith("std/") else path
+        status = m.get("status", "")
+        mark = "<a href=\"%s%s\">%s</a>" % (esc(COVERAGE), esc(path[len("std/"):]), esc(status)) if status else ""
+        rows.append("<tr%s><td><a href=\"%s\">%s</a></td><td class=\"st\">%s</td><td>%s</td></tr>" % (
+            " class=\"nested\"" if nested else "", esc(href(path, std["version"])), esc(name), mark,
+            inline_code(m.get("summary", ""), wrap_slash=True)))
+    return ("<table class=\"std\"><thead><tr><th>Name</th><th>Status</th><th>Synopsis</th></tr></thead><tbody>%s</tbody></table>"
+            % "".join(rows))
 
 
 def redirect(target):
