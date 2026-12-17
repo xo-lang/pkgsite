@@ -50,6 +50,17 @@ class StdIndexTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_synopsis_breaks_after_slashes(self):
+        # a Go path wider than a phone's synopsis column breaks after a
+        # slash, not mid-word (golang.org/x/crypto/bcr|ypt at 390 px)
+        std = {"version": "v0.60.0", "modules": [
+            {"path": "std/bcrypt", "summary": "Password hashes, as golang.org/x/crypto/bcrypt.", "status": "Proven"},
+            {"path": "std/base64", "summary": "Uses `a/b` code.", "status": ""}]}
+        html = render.std_table(std)
+        self.assertIn("as golang.org/<wbr>x/<wbr>crypto/<wbr>bcrypt.", html)
+        self.assertIn("<code>a/<wbr>b</code>", html)
+        self.assertNotIn("bcrypt/<wbr>", html)  # the row's link keeps its href
+
     def test_parse_status(self):
         self.assertEqual(build.parse_std_status("xml=Proven term/vt=Solid"), {"xml": "Proven", "term/vt": "Solid"})
         self.assertEqual(build.parse_std_status(""), {})

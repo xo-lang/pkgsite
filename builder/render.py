@@ -200,12 +200,16 @@ def footer(source="", license_note="", generated="", notice=""):
     return "".join(out)
 
 
-def inline_code(text):
-    """text escaped, with `code` spans as <code>."""
+def inline_code(text, wrap_slash=False):
+    """text escaped, with `code` spans as <code>; with wrap_slash, a line
+    break allowed after each slash of the text (<wbr>)."""
+    def e(x):
+        x = esc(x)
+        return x.replace("/", "/<wbr>") if wrap_slash else x
     parts = text.split("`")
     if len(parts) % 2 == 0:
-        return esc(text)
-    return "".join(esc(x) if i % 2 == 0 else "<code>%s</code>" % esc(x) for i, x in enumerate(parts))
+        return e(text)
+    return "".join(e(x) if i % 2 == 0 else "<code>%s</code>" % e(x) for i, x in enumerate(parts))
 
 
 def generated_line(what, dated=False):
@@ -420,7 +424,9 @@ COVERAGE = "https://xolang.dev/docs/std-coverage/#mod-"
 def std_table(std):
     """The standard library in pkg.go.dev/std's format: a row per module,
     sorted by path, a module under another one's path indented with its
-    last segment as the name; the first sentence of its doc; its status
+    last segment as the name; the first sentence of its doc, with a line
+    break allowed after each slash so a Go path wraps there on a phone
+    rather than mid-word; its status
     (Proven, Solid, ...) linking to its row of xolang.dev's coverage
     table (task #2382)."""
     mods = sorted(std.get("modules", []), key=lambda m: m["path"])
@@ -435,7 +441,7 @@ def std_table(std):
         mark = "<a href=\"%s%s\">%s</a>" % (esc(COVERAGE), esc(path[len("std/"):]), esc(status)) if status else ""
         rows.append("<tr%s><td><a href=\"%s\">%s</a></td><td class=\"st\">%s</td><td>%s</td></tr>" % (
             " class=\"nested\"" if nested else "", esc(href(path, std["version"])), esc(name), mark,
-            inline_code(m.get("summary", ""))))
+            inline_code(m.get("summary", ""), wrap_slash=True)))
     return ("<table class=\"std\"><thead><tr><th>Name</th><th>Status</th><th>Synopsis</th></tr></thead><tbody>%s</tbody></table>"
             % "".join(rows))
 
