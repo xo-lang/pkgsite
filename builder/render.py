@@ -296,7 +296,8 @@ def std_paragraph(src, name=""):
     for l in src.split("\n"):
         if not l.startswith("//"):
             break
-        x = l[2:].strip()
+        # a /// header (0.64.1's std/term/vt.xo) as a // one
+        x = (l[3:] if l.startswith("///") else l[2:]).strip()
         if not x or x.startswith("-"):
             break
         lines.append(x)

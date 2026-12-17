@@ -16,6 +16,19 @@ GET_TIMEOUT = 900
 RATE_LIMIT_WAITS = (15, 60)
 
 
+# std's directories that hold no nested module
+NOT_STD_DIRS = {"native", "llrt", "testdata", "changes", "evidence", "tzdata"}
+
+
+
+def _nested_dir(std, d):
+    """Whether std/d holds nested modules: its parent module std/d.xo
+    exists (an allowlist: std/term for std/term/vt) and d is not one of
+    std's own directories (a second guard)."""
+    return (d not in NOT_STD_DIRS and not d.startswith(".") and os.path.isdir(os.path.join(std, d))
+            and os.path.isfile(os.path.join(std, d + ".xo")))
+
+
 class Tool:
     def __init__(self, xo, work, proxy, sumdb, sandbox="none"):
         self.xo = os.path.abspath(xo)
@@ -117,18 +130,46 @@ class Tool:
         r = self.run(args, cwd, True, DOC_TIMEOUT)
         return _json(r, "xo " + " ".join(args))
 
+    def std_dir(self):
+        """The release's std, next to the xo binary: <release>/lib/xo/std."""
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(self.xo))), "lib", "xo", "std")
+
     def std_list(self):
+        """xo doc --json std, plus the release's nested modules, which xo
+        up to 0.64.1 does not list (task #2382): std/DIR/NAME.xo under a
+        parent module std/DIR.xo (std/term/vt under std/term), DIR not one
+        of NOT_STD_DIRS."""
         r = self.run(["doc", "--json", "std"], self.home, True, DOC_TIMEOUT)
-        return _json(r, "xo doc std")
+        mods = _json(r, "xo doc std")
+        have = {m.get("module") for m in mods}
+        std = self.std_dir()
+        try:
+            dirs = sorted(os.listdir(std))
+        except OSError:
+            dirs = []
+        for d in dirs:
+            if not _nested_dir(std, d):
+                continue
+            for f in sorted(os.listdir(os.path.join(std, d))):
+                if not f.endswith(".xo") or f.endswith("_test.xo") or not os.path.isfile(os.path.join(std, d, f)):
+                    continue
+                name = "std/%s/%s" % (d, f[:-3])
+                if name not in have:
+                    mods.append({"module": name, "summary": ""})
+        return sorted(mods, key=lambda m: m.get("module", ""))
 
     def std_source(self, name):
         """The text of std module name's declaration file in the release
-        next to the xo binary (<release>/lib/xo/std/<name>.xo), or "" when
-        the release has none there."""
+        next to the xo binary (<release>/lib/xo/std/<name>.xo, a nested
+        module's <release>/lib/xo/std/DIR/NAME.xo), or "" when the release
+        has none there."""
         base = name[len("std/"):] if name.startswith("std/") else name
-        if not base or "/" in base or base.startswith("."):
+        parts = base.split("/")
+        if not base or len(parts) > 2 or any(not p or p.startswith(".") for p in parts):
             return ""
-        f = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(self.xo))), "lib", "xo", "std", base + ".xo")
+        if len(parts) == 2 and not _nested_dir(self.std_dir(), parts[0]):
+            return ""
+        f = os.path.join(self.std_dir(), *parts) + ".xo"
         try:
             with open(f, encoding="utf-8") as h:
                 return h.read(1 << 20)
