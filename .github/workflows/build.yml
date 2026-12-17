@@ -26,6 +26,10 @@ on:
         description: "restore: a build run id whose site artifact's catalog.json is folded into the published catalog"
         required: false
         default: ""
+      allow_catalog_shrink:
+        description: "publish a catalog with fewer modules, versions or no std than the published one (the build refuses otherwise)"
+        type: boolean
+        default: false
       rebuild:
         description: "rebuild published versions instead of the feed: all, an SDK (aws, azure, gcp, openai) or a module path pattern"
         required: false
@@ -71,6 +75,7 @@ jobs:
       MODULES: ${{ inputs.modules }}
       STD: ${{ inputs.std }}
       MERGE_RUN: ${{ inputs.merge_catalog_run }}
+      ALLOW_SHRINK: ${{ inputs.allow_catalog_shrink }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,6 +117,7 @@ jobs:
           for m in $MODULES; do set -- "$@" --module "$m"; done
           if [ "$STD" = "true" ]; then set -- "$@" --std; fi
           if [ -n "$MERGE_RUN" ]; then set -- "$@" --merge-catalog "$RUNNER_TEMP/restore/catalog.json"; fi
+          if [ "$ALLOW_SHRINK" = "true" ]; then set -- "$@" --allow-shrink; fi
           python3 -E -s -m builder.build "$@"
           # --advance writes state/position.json (feed runs only); the
           # position is committed only after the publish job uploaded the site
@@ -222,8 +228,12 @@ jobs:
           merge-multiple: true
           path: site
       - id: finish
+        env:
+          ALLOW_SHRINK: ${{ inputs.allow_catalog_shrink }}
         run: |
-          python3 -E -s -m builder.build --site site --catalog https://pkg.xolang.org/catalog.json --finish-parts
+          set -- --site site --catalog https://pkg.xolang.org/catalog.json --finish-parts
+          if [ "$ALLOW_SHRINK" = "true" ]; then set -- "$@" --allow-shrink; fi
+          python3 -E -s -m builder.build "$@"
           if [ -f site/catalog.json ]; then echo "built=1" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -441,7 +441,7 @@ def write_part(site, name, part):
     write(site, "%s/%s.json" % (PARTS, name), json.dumps(part, sort_keys=True, separators=(",", ":")))
 
 
-def finish_parts(site, catalog):
+def finish_parts(site, catalog, before=None, allow_shrink=False):
     """Folds every shard's catalog part (site/_parts/*.json) into catalog,
     removes the parts and writes the catalog wide pages (finish). Returns
     the modules touched."""
@@ -460,7 +460,7 @@ def finish_parts(site, catalog):
         os.remove(os.path.join(d, name))
     if os.path.isdir(d):
         os.rmdir(d)
-    finish(site, catalog, touched)
+    finish(site, catalog, touched, before, allow_shrink)
     return touched
 
 
@@ -757,7 +757,42 @@ document.addEventListener("DOMContentLoaded",function(){
 </script>"""
 
 
-def finish(site, catalog, touched):
+def catalog_shape(catalog):
+    """What a later catalog must still hold: each module's versions and
+    whether std is rendered (the shrink guard, finish)."""
+    return {"modules": {p: set(m.get("versions", [])) for p, m in catalog.get("modules", {}).items()},
+            "std": bool(catalog.get("std", {}).get("version"))}
+
+
+def shrunk(before, catalog):
+    """What catalog lost against before (catalog_shape): dropped modules,
+    dropped versions, std. Empty when nothing was lost."""
+    now = catalog_shape(catalog)
+    lost = []
+    gone = sorted(set(before["modules"]) - set(now["modules"]))
+    if gone:
+        lost.append("%d module(s) dropped (%s%s)" % (len(gone), ", ".join(gone[:3]), ", ..." if len(gone) > 3 else ""))
+    vs = sum(len(v - now["modules"][p]) for p, v in before["modules"].items() if p in now["modules"])
+    if vs:
+        lost.append("%d version(s) dropped" % vs)
+    if before["std"] and not now["std"]:
+        lost.append("std dropped")
+    return lost
+
+
+def finish(site, catalog, touched, before=None, allow_shrink=False):
+    """Writes the touched modules' pages and the catalog wide pages: the
+    home page, the search index, catalog.json. With before (catalog_shape
+    of the catalog as loaded), a catalog that lost a module, a version or
+    std raises CatalogError before anything is written, unless
+    allow_shrink (lead #2391, task #2382: run 49814391113 published a
+    catalog of 130 of 1731 modules)."""
+    if before is not None:
+        lost = shrunk(before, catalog)
+        if lost and not allow_shrink:
+            raise CatalogError("the catalog would shrink: %s (allow_catalog_shrink allows it)" % "; ".join(lost))
+        if lost:
+            print("::warning::the catalog shrinks (allowed): %s" % "; ".join(lost))
     for path in sorted(touched):
         mod = catalog["modules"][path]
         latest = paths.latest(mod["versions"])
@@ -814,7 +849,11 @@ def main_rebuild(ap, a):
         return 1
     os.makedirs(a.site, exist_ok=True)
     if a.finish_parts:
-        touched = finish_parts(a.site, catalog)
+        try:
+            touched = finish_parts(a.site, catalog, catalog_shape(catalog), a.allow_shrink)
+        except CatalogError as e:
+            print("::error::%s; nothing published" % e)
+            return 1
         print("finished %d module(s); catalog has %d" % (len(touched), len(catalog["modules"])))
         return 0
     if not catalog["modules"]:
@@ -854,6 +893,7 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--allow-shrink", action="store_true", help="publish a catalog with fewer modules, versions or no std than it loaded")
     ap.add_argument("--merge-catalog", default="", help="an earlier full catalog.json (a file) to fold into --catalog: a restore")
     ap.add_argument("--advance", action="store_true", help="write the new feed position to --state")
     ap.add_argument("--max", type=int, default=0, help="build at most this many versions this run (0: no limit); the position stops at the last one taken")
@@ -885,6 +925,7 @@ def main(argv=None):
     except CatalogError as e:
         print("::error::%s; nothing built, so the published catalog stays as it is" % e)
         return 1
+    before = catalog_shape(catalog)
     if a.merge_catalog:
         try:
             old = load_catalog(a.merge_catalog)
@@ -921,7 +962,11 @@ def main(argv=None):
     touched, failed, last = r["touched"], r["failed"], r["position"]
     if a.std:
         build_std(tool, a.site, catalog)
-    finish(a.site, catalog, touched)
+    try:
+        finish(a.site, catalog, touched, before, a.allow_shrink)
+    except CatalogError as e:
+        print("::error::%s; nothing published" % e)
+        return 1
     if a.advance and not a.module:
         os.makedirs(a.state, exist_ok=True)
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
