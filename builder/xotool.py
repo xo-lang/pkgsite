@@ -16,6 +16,10 @@ GET_TIMEOUT = 900
 RATE_LIMIT_WAITS = (15, 60)
 
 
+# std's directories that hold no nested module
+NOT_STD_DIRS = {"native", "testdata", "changes", "evidence", "tzdata"}
+
+
 class Tool:
     def __init__(self, xo, work, proxy, sumdb, sandbox="none"):
         self.xo = os.path.abspath(xo)
@@ -117,18 +121,43 @@ class Tool:
         r = self.run(args, cwd, True, DOC_TIMEOUT)
         return _json(r, "xo " + " ".join(args))
 
+    def std_dir(self):
+        """The release's std, next to the xo binary: <release>/lib/xo/std."""
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(self.xo))), "lib", "xo", "std")
+
     def std_list(self):
+        """xo doc --json std, plus the release's nested modules
+        (std/DIR/NAME.xo: std/term/vt), which xo up to 0.64.1 does not
+        list (task #2382)."""
         r = self.run(["doc", "--json", "std"], self.home, True, DOC_TIMEOUT)
-        return _json(r, "xo doc std")
+        mods = _json(r, "xo doc std")
+        have = {m.get("module") for m in mods}
+        std = self.std_dir()
+        try:
+            dirs = sorted(os.listdir(std))
+        except OSError:
+            dirs = []
+        for d in dirs:
+            if d in NOT_STD_DIRS or d.startswith(".") or not os.path.isdir(os.path.join(std, d)):
+                continue
+            for f in sorted(os.listdir(os.path.join(std, d))):
+                if not f.endswith(".xo") or f.endswith("_test.xo") or not os.path.isfile(os.path.join(std, d, f)):
+                    continue
+                name = "std/%s/%s" % (d, f[:-3])
+                if name not in have:
+                    mods.append({"module": name, "summary": ""})
+        return sorted(mods, key=lambda m: m.get("module", ""))
 
     def std_source(self, name):
         """The text of std module name's declaration file in the release
-        next to the xo binary (<release>/lib/xo/std/<name>.xo), or "" when
-        the release has none there."""
+        next to the xo binary (<release>/lib/xo/std/<name>.xo, a nested
+        module's <release>/lib/xo/std/DIR/NAME.xo), or "" when the release
+        has none there."""
         base = name[len("std/"):] if name.startswith("std/") else name
-        if not base or "/" in base or base.startswith("."):
+        parts = base.split("/")
+        if not base or len(parts) > 2 or any(not p or p.startswith(".") for p in parts) or (len(parts) == 2 and parts[0] in NOT_STD_DIRS):
             return ""
-        f = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(self.xo))), "lib", "xo", "std", base + ".xo")
+        f = os.path.join(self.std_dir(), *parts) + ".xo"
         try:
             with open(f, encoding="utf-8") as h:
                 return h.read(1 << 20)
