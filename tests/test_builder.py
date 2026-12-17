@@ -284,6 +284,35 @@ class FeedTest(unittest.TestCase):
         build.merge_catalog(cur, old)
         self.assertEqual(cur["std"]["version"], "v0.64.0")
 
+    def test_shrink_guard(self):
+        # lead #2391 (task #2382): a build that would publish fewer modules,
+        # versions or no std than it loaded stops before writing anything
+        loaded = {"schema": 1, "std": {"version": "v0.64.0", "modules": []}, "modules": {
+            "a.org/m": {"versions": ["v1.0.0", "v1.1.0"], "builds": {}},
+            "a.org/n": {"versions": ["v0.1.0"], "builds": {}}}}
+        before = build.catalog_shape(loaded)
+        cases = {
+            "module dropped": {"schema": 1, "std": loaded["std"], "modules": {"a.org/m": loaded["modules"]["a.org/m"]}},
+            "version dropped": {"schema": 1, "std": loaded["std"], "modules": {
+                "a.org/m": {"versions": ["v1.0.0"], "builds": {}}, "a.org/n": loaded["modules"]["a.org/n"]}},
+            "std dropped": {"schema": 1, "modules": loaded["modules"]},
+        }
+        for name, cat in cases.items():
+            with self.subTest(name):
+                self.assertTrue(build.shrunk(before, cat), name)
+                d = tempfile.mkdtemp()
+                try:
+                    with self.assertRaises(build.CatalogError):
+                        build.finish(d, cat, set(), before=before)
+                    self.assertFalse(os.path.exists(os.path.join(d, "catalog.json")), "a refused catalog was written")
+                    build.finish(d, cat, set(), before=before, allow_shrink=True)
+                    self.assertTrue(os.path.exists(os.path.join(d, "catalog.json")))
+                finally:
+                    shutil.rmtree(d)
+        grown = json.loads(json.dumps(loaded))
+        grown["modules"]["a.org/o"] = {"versions": ["v0.1.0"], "builds": {}}
+        self.assertEqual(build.shrunk(before, grown), [])
+
     def test_catalog_cap_fits_the_catalog(self):
         # the full catalog was 70 MiB on 2026-12-16
         self.assertGreaterEqual(build.CATALOG_MAX, 512 << 20)
