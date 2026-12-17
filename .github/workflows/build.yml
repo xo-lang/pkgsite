@@ -22,6 +22,10 @@ on:
         description: "render the xo release's std"
         type: boolean
         default: false
+      merge_catalog_run:
+        description: "restore: a build run id whose site artifact's catalog.json is folded into the published catalog"
+        required: false
+        default: ""
       rebuild:
         description: "rebuild published versions instead of the feed: all, an SDK (aws, azure, gcp, openai) or a module path pattern"
         required: false
@@ -55,6 +59,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      # merge_catalog_run downloads an earlier run's artifact
+      actions: read
     outputs:
       built: ${{ steps.build.outputs.built }}
     env:
@@ -64,6 +70,7 @@ jobs:
       XO_SUMDB: ${{ vars.XO_SUMDB }}
       MODULES: ${{ inputs.modules }}
       STD: ${{ inputs.std }}
+      MERGE_RUN: ${{ inputs.merge_catalog_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,6 +86,17 @@ jobs:
         run: scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
       - name: Std summaries
         run: XO_STD_DIR="$RUNNER_TEMP/xo/lib/xo/std" scripts/no-annotations.sh python3 -E -s -m unittest tests.test_std_summaries
+      - name: Restore catalog
+        # task #2382: run 49814391113 published a catalog of 130 modules
+        # after its fetch of the full one failed; this folds an earlier run's
+        # full catalog back in (builder.build --merge-catalog)
+        if: ${{ inputs.merge_catalog_run != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}/restore
+          run-id: ${{ inputs.merge_catalog_run }}
+          github-token: ${{ github.token }}
       - name: Build
         id: build
         run: |
@@ -93,6 +111,7 @@ jobs:
           # the build fails when neither works
           for m in $MODULES; do set -- "$@" --module "$m"; done
           if [ "$STD" = "true" ]; then set -- "$@" --std; fi
+          if [ -n "$MERGE_RUN" ]; then set -- "$@" --merge-catalog "$RUNNER_TEMP/restore/catalog.json"; fi
           python3 -E -s -m builder.build "$@"
           # --advance writes state/position.json (feed runs only); the
           # position is committed only after the publish job uploaded the site

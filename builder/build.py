@@ -45,6 +45,33 @@ FEED_MAX = 2000
 USER_AGENT = "xo-pkgsite-builder (+https://github.com/xo-lang/pkgsite)"
 
 
+def merge_catalog(cur, old):
+    """Folds an earlier full catalog (old) into cur, for a restore (task
+    #2382: run 49814391113 published a catalog of 130 modules). A module or
+    version only old has is added; what cur holds wins, as it was built
+    later; old's std is taken only when cur has no std version. Returns the number of
+    modules and versions added."""
+    added = 0
+    mods = cur.setdefault("modules", {})
+    for path, om in sorted(old.get("modules", {}).items()):
+        cm = mods.get(path)
+        if cm is None:
+            mods[path] = om
+            added += 1
+            continue
+        vs = cm.setdefault("versions", [])
+        builds = cm.setdefault("builds", {})
+        for v in om.get("versions", []):
+            if v not in vs:
+                vs.append(v)
+                added += 1
+        for v, b in om.get("builds", {}).items():
+            builds.setdefault(v, b)
+    if not cur.get("std", {}).get("version") and old.get("std", {}).get("version"):
+        cur["std"] = old["std"]
+    return added
+
+
 def http_get(url, timeout=60, limit=64 << 20):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -827,6 +854,7 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--merge-catalog", default="", help="an earlier full catalog.json (a file) to fold into --catalog: a restore")
     ap.add_argument("--advance", action="store_true", help="write the new feed position to --state")
     ap.add_argument("--max", type=int, default=0, help="build at most this many versions this run (0: no limit); the position stops at the last one taken")
     ap.add_argument("--rebuild", default="", metavar="SELECTOR",
@@ -857,6 +885,13 @@ def main(argv=None):
     except CatalogError as e:
         print("::error::%s; nothing built, so the published catalog stays as it is" % e)
         return 1
+    if a.merge_catalog:
+        try:
+            old = load_catalog(a.merge_catalog)
+        except CatalogError as e:
+            print("::error::--merge-catalog: %s" % e)
+            return 1
+        print("merge-catalog: %d module(s) and version(s) added from %s" % (merge_catalog(catalog, old), a.merge_catalog))
     os.makedirs(a.site, exist_ok=True)
     pos_file = os.path.join(a.state, "position.json")
     pos = {}

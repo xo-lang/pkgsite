@@ -261,6 +261,29 @@ class FeedTest(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_merge_catalog(self):
+        # task #2382: the restore folds run 49702426634's full catalog back
+        # into the live one; what the live one built since wins
+        cur = {"schema": 1, "modules": {
+            "github.com/xo-lang/gcp": {"versions": ["v0.1.0", "v0.2.0"], "builds": {"v0.1.0": {"docs": True}, "v0.2.0": {"docs": True}}},
+            "github.com/xo-lang/aws": {"versions": ["v0.9.0"], "builds": {"v0.9.0": {"docs": True, "new": 1}}}}}
+        old = {"schema": 1, "std": {"version": "v0.60.0", "modules": [{"path": "std/xml", "summary": "x", "symbols": []}]},
+               "modules": {
+            "github.com/xo-lang/gcp": {"versions": ["v0.1.0"], "builds": {"v0.1.0": {"docs": False}}},
+            "github.com/xo-lang/aws": {"versions": ["v0.8.0", "v0.9.0"], "builds": {"v0.8.0": {"docs": True}, "v0.9.0": {"docs": True, "new": 0}}},
+            "github.com/xo-lang/azure": {"versions": ["v0.1.0"], "builds": {"v0.1.0": {"docs": True}}}}}
+        n = build.merge_catalog(cur, old)
+        self.assertEqual(n, 2)  # azure, and aws v0.8.0
+        m = cur["modules"]
+        self.assertEqual(sorted(m), ["github.com/xo-lang/aws", "github.com/xo-lang/azure", "github.com/xo-lang/gcp"])
+        self.assertEqual(m["github.com/xo-lang/aws"]["versions"], ["v0.9.0", "v0.8.0"])
+        self.assertEqual(m["github.com/xo-lang/aws"]["builds"]["v0.9.0"]["new"], 1)
+        self.assertTrue(m["github.com/xo-lang/gcp"]["builds"]["v0.1.0"]["docs"])
+        self.assertEqual(cur["std"]["version"], "v0.60.0")
+        cur["std"] = {"version": "v0.64.0", "modules": []}
+        build.merge_catalog(cur, old)
+        self.assertEqual(cur["std"]["version"], "v0.64.0")
+
     def test_catalog_cap_fits_the_catalog(self):
         # the full catalog was 70 MiB on 2026-12-16
         self.assertGreaterEqual(build.CATALOG_MAX, 512 << 20)
