@@ -24,6 +24,8 @@ class StdNestedTest(unittest.TestCase):
             "term/vt_test.xo": "// a test\n",
             "native/xml.xo": "// native\n",
             "testdata/x.xo": "// testdata\n",
+            "llrt/rt.xo": "// a runtime file, no std/llrt.xo\n",
+            "orphan/x.xo": "// a directory with no std/orphan.xo\n",
         }
         for rel_path, text in files.items():
             p = os.path.join(std, rel_path)
@@ -48,7 +50,7 @@ class StdNestedTest(unittest.TestCase):
     def test_source_of_nested(self):
         self.assertEqual(self.tool.std_source("std/term/vt"), "// std/term/vt: A terminal emulator.\n")
         self.assertEqual(self.tool.std_source("std/xml"), "// std/xml: XML.\n")
-        for bad in ("std/native/xml", "std/testdata/x", "std/../etc", "std/term/../xml", "std/a/b/c"):
+        for bad in ("std/native/xml", "std/testdata/x", "std/llrt/rt", "std/orphan/x", "std/../etc", "std/term/../xml", "std/a/b/c"):
             self.assertEqual(self.tool.std_source(bad), "", bad)
 
     def test_triple_slash_header(self):
