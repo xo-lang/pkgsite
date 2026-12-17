@@ -124,23 +124,43 @@ def run_todo(todo, since, build_one, max_builds, failures):
     return {"touched": touched, "built": built, "failed": failed, "left": left, "position": position, "failures": failures, "gave_up": gave_up}
 
 
+# The catalog's fetch cap: the full catalog was 70 MiB on 2026-12-16,
+# past http_get's 64 MiB default (task #2382).
+CATALOG_MAX = 1 << 30
+
+
+class CatalogError(Exception):
+    """The earlier runs' catalog could not be read. The build stops: a run
+    that went on with an empty catalog would publish one holding only what
+    it built (task #2382: run 49814391113 dropped std, aws and azure)."""
+
+
 def load_catalog(source):
+    """The catalog of earlier runs. No source, a missing file or a URL that
+    answers 404 starts empty (a new site); any other failure raises
+    CatalogError."""
     empty = {"schema": 1, "modules": {}}
     if not source:
         return empty
     try:
         if source.startswith(("https://", "http://")):
-            data = json.loads(http_get(source).decode("utf-8"))
+            try:
+                raw = http_get(source, limit=CATALOG_MAX)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    print("catalog: %s: not found (starting empty)" % source, file=sys.stderr)
+                    return empty
+                raise
+            data = json.loads(raw.decode("utf-8"))
         elif os.path.exists(source):
             with open(source, encoding="utf-8") as f:
                 data = json.load(f)
         else:
             return empty
-    except Exception as e:  # a missing or unreadable catalog starts empty
-        print("catalog: %s: %s (starting empty)" % (source, e), file=sys.stderr)
-        return empty
+    except Exception as e:
+        raise CatalogError("catalog: %s: %s" % (source, e)) from e
     if not isinstance(data, dict) or not isinstance(data.get("modules"), dict):
-        return empty
+        raise CatalogError("catalog: %s: no modules object" % source)
     return data
 
 
@@ -760,7 +780,11 @@ def main_rebuild(ap, a):
     if a.rebuild and a.finish_parts:
         ap.error("--rebuild and --finish-parts are separate jobs")
     render.BUILD["date"] = build_date()
-    catalog = load_catalog(a.catalog)
+    try:
+        catalog = load_catalog(a.catalog)
+    except CatalogError as e:
+        print("::error::%s; nothing built, so the published catalog stays as it is" % e)
+        return 1
     os.makedirs(a.site, exist_ok=True)
     if a.finish_parts:
         touched = finish_parts(a.site, catalog)
@@ -828,7 +852,11 @@ def main(argv=None):
     tool = xotool.Tool(a.xo, a.work, a.proxy, "off" if a.no_verify else a.sumdb, a.sandbox)
     render.BUILD["xo"] = tool.version()
     render.BUILD["date"] = build_date()
-    catalog = load_catalog(a.catalog)
+    try:
+        catalog = load_catalog(a.catalog)
+    except CatalogError as e:
+        print("::error::%s; nothing built, so the published catalog stays as it is" % e)
+        return 1
     os.makedirs(a.site, exist_ok=True)
     pos_file = os.path.join(a.state, "position.json")
     pos = {}
