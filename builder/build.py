@@ -494,10 +494,36 @@ def parse_std_status(text):
     return out
 
 
-def build_std(tool, site, catalog, status=None):
+# The longest synopsis the std index shows from a release: xo's std
+# headers open with a one-line summary of at most this many characters
+# (xo's cmd/xo TestStdSummaries, task #2382).
+SYNOPSIS_MAX = 90
+
+
+def parse_std_synopses(text):
+    """`{"xml": "XML: ...", ...}`: main's summary line of each std module
+    (no `std/`), as pkgsite-std.sh passes it, each at most SYNOPSIS_MAX."""
+    if not text.strip():
+        return {}
+    try:
+        out = json.loads(text)
+    except ValueError as e:
+        raise ValueError("--std-synopses: not JSON: %s" % e)
+    if not isinstance(out, dict):
+        raise ValueError("--std-synopses: want a JSON object")
+    for name, s in out.items():
+        if not isinstance(s, str) or not s or len(s) > SYNOPSIS_MAX:
+            raise ValueError("--std-synopses: %s: want a sentence of at most %d characters" % (name, SYNOPSIS_MAX))
+    return out
+
+
+def build_std(tool, site, catalog, status=None, synopses=None):
     """Renders the xo's std and records it in catalog["std"]. status maps a
     module name (no `std/`) to its coverage level; a module it does not
-    name keeps the level the catalog had."""
+    name keeps the level the catalog had. synopses maps a module name to
+    main's summary line: a release cut before the one-line summaries
+    shows it in the index (and search) where its own first sentence is
+    over SYNOPSIS_MAX; the module's page keeps the release's text."""
     ver = tool.version()
     if not ver:
         raise RuntimeError("xo version: no answer")
@@ -531,6 +557,9 @@ def build_std(tool, site, catalog, status=None):
             s = m.get("summary", "")
             para = "" if s.startswith("see ") or s.endswith("...") else s
         summary = render.first_sentence(para)
+        short = (synopses or {}).get(name[len("std/"):])
+        if short and len(summary) > SYNOPSIS_MAX:
+            summary = short
         body = ("<h1>%s</h1><p class=\"meta\"><span>Xo %s</span></p>%s%s" % (
             render.esc(name), render.esc(ver), render.doc_html(para),
             render.package_body(entries[0], srcfn)))
@@ -918,6 +947,7 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--std-synopses", default="", help="with --std: main's summary line per module as a JSON object, shown where the release's first sentence is over %d characters (pkgsite-std.sh)" % SYNOPSIS_MAX)
     ap.add_argument("--std-status", default="", help="with --std: each module's coverage status, `xml=Proven term/vt=Solid` (release-all.sh)")
     ap.add_argument("--allow-shrink", action="store_true", help="publish a catalog with fewer modules, versions or no std than it loaded")
     ap.add_argument("--merge-catalog", default="", help="an earlier full catalog.json (a file) to fold into --catalog: a restore")
@@ -989,9 +1019,10 @@ def main(argv=None):
     if a.std:
         try:
             status = parse_std_status(a.std_status)
+            synopses = parse_std_synopses(a.std_synopses)
         except ValueError as e:
             ap.error(str(e))
-        build_std(tool, a.site, catalog, status)
+        build_std(tool, a.site, catalog, status, synopses)
     try:
         finish(a.site, catalog, touched, before, a.allow_shrink)
     except CatalogError as e:

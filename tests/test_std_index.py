@@ -61,6 +61,29 @@ class StdIndexTest(unittest.TestCase):
         self.assertIn("<code>a/<wbr>b</code>", html)
         self.assertNotIn("bcrypt/<wbr>", html)  # the row's link keeps its href
 
+    def test_long_synopsis_from_main(self):
+        # a release cut before the one-line summaries (0.63.2, 0.64.1): a
+        # first sentence over the limit takes main's summary line when one
+        # is given; a short one and a module main does not name keep the
+        # release's own; the module's page keeps the release's text
+        fake = FakeStd()
+        long = "Draws " + "and draws " * 12 + "on a terminal."
+        fake.mods["std/term"] = "// %s More.\n" % long
+        fake.mods["std/term/vt"] = "// %s\n" % long
+        catalog = {}
+        syn = build.parse_std_synopses(json.dumps({"term": "Terminal drawing.", "xml": "XML from main."}))
+        build.build_std(fake, self.site, catalog, synopses=syn)
+        got = {m["path"]: m["summary"] for m in catalog["std"]["modules"]}
+        self.assertEqual(got["std/term"], "Terminal drawing.")
+        self.assertEqual(got["std/xml"], "Reads and writes XML.")
+        self.assertEqual(got["std/term/vt"], long)
+        self.assertIn(long, read(self.site, "std/term@v0.64.0/index.html"))
+        with self.assertRaises(ValueError):
+            build.parse_std_synopses(json.dumps({"xml": "x" * 91 + "."}))
+        with self.assertRaises(ValueError):
+            build.parse_std_synopses("not json")
+        self.assertEqual(build.parse_std_synopses(""), {})
+
     def test_parse_status(self):
         self.assertEqual(build.parse_std_status("xml=Proven term/vt=Solid"), {"xml": "Proven", "term/vt": "Solid"})
         self.assertEqual(build.parse_std_status(""), {})
