@@ -221,6 +221,50 @@ class FeedTest(unittest.TestCase):
     def test_catalog_missing(self):
         self.assertEqual(build.load_catalog("/nonexistent/catalog.json")["modules"], {})
 
+    def _with_get(self, get, fn):
+        old = build.http_get
+        build.http_get = get
+        try:
+            return fn()
+        finally:
+            build.http_get = old
+
+    def test_catalog_fetch_error_stops(self):
+        # task #2382: run 49814391113's catalog fetch passed http_get's cap,
+        # the build started empty and published a catalog of the 130 modules
+        # it built, dropping std, aws and azure from the home page and search
+        def get(url, timeout=60, limit=0):
+            raise RuntimeError("%s: answer over %d bytes" % (url, 64 << 20))
+        with self.assertRaises(build.CatalogError):
+            self._with_get(get, lambda: build.load_catalog("https://pkg.example/catalog.json"))
+
+    def test_catalog_not_found_starts_empty(self):
+        import urllib.error
+
+        def get(url, timeout=60, limit=0):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        cat = self._with_get(get, lambda: build.load_catalog("https://pkg.example/catalog.json"))
+        self.assertEqual(cat["modules"], {})
+
+    def test_catalog_unreadable_stops(self):
+        def get(url, timeout=60, limit=0):
+            return b'{"schema": 1}'
+        with self.assertRaises(build.CatalogError):
+            self._with_get(get, lambda: build.load_catalog("https://pkg.example/catalog.json"))
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "catalog.json")
+            with open(p, "w") as f:
+                f.write("{not json")
+            with self.assertRaises(build.CatalogError):
+                build.load_catalog(p)
+        finally:
+            shutil.rmtree(d)
+
+    def test_catalog_cap_fits_the_catalog(self):
+        # the full catalog was 70 MiB on 2026-12-16
+        self.assertGreaterEqual(build.CATALOG_MAX, 512 << 20)
+
 
 if __name__ == "__main__":
     unittest.main()
