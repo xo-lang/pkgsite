@@ -482,12 +482,29 @@ def _symbol_names(ent):
     return sorted(out)
 
 
-def build_std(tool, site, catalog):
+def parse_std_status(text):
+    """`xml=Proven term/vt=Solid`: each std module's status (stdcov's
+    features level, without `std/`), as release-all.sh passes it."""
+    out = {}
+    for w in text.split():
+        name, eq, status = w.partition("=")
+        if not eq or not name or not status:
+            raise ValueError("--std-status %r: want NAME=STATUS" % w)
+        out[name] = status
+    return out
+
+
+def build_std(tool, site, catalog, status=None):
+    """Renders the xo's std and records it in catalog["std"]. status maps a
+    module name (no `std/`) to its coverage level; a module it does not
+    name keeps the level the catalog had."""
     ver = tool.version()
     if not ver:
         raise RuntimeError("xo version: no answer")
     v = "v" + ver
     std = catalog.setdefault("std", {})
+    old = {m["path"]: m.get("status", "") for m in std.get("modules", [])}
+    status = status or {}
     std["version"] = v
     std["modules"] = []
     for m in tool.std_list():
@@ -522,7 +539,11 @@ def build_std(tool, site, catalog):
                              render.generated_line("Xo %s" % v))
         write(site, render.href(name, v)[1:], render.page("%s (Xo %s)" % (name, ver), body, summary, foot=foot))
         write(site, render.href(name)[1:], render.redirect(render.href(name, v)))
-        std["modules"].append({"path": name, "summary": summary, "symbols": _symbol_names(entries[0])})
+        entry = {"path": name, "summary": summary, "symbols": _symbol_names(entries[0])}
+        st = status.get(name[len("std/"):], old.get(name, ""))
+        if st:
+            entry["status"] = st
+        std["modules"].append(entry)
 
 
 # The index's search box: hidden until the script runs, so with scripts
@@ -813,14 +834,18 @@ def finish(site, catalog, touched, before=None, allow_shrink=False):
         for imp, syms in sorted((b.get("symbols") or {}).items()):
             search.append({"path": imp, "module": path, "version": latest, "summary": "", "symbols": syms})
     std = catalog.get("std", {})
-    std_items = "".join("<li><a href=\"%s\">%s</a><span class=\"meta\">%s</span></li>" % (
-        render.esc(render.href(m["path"], std["version"])), render.esc(m["path"]), render.inline_code(m.get("summary", "")))
-        for m in std.get("modules", []))
+    std_table = render.std_table(std) if std.get("modules") else ""
     for m in std.get("modules", []):
         search.append({"path": m["path"], "module": m["path"], "version": std["version"], "summary": m.get("summary", ""), "symbols": m.get("symbols", [])})
     body = "<h1>Xo packages</h1>" + SEARCH_BOX + "<div id=\"all\">"
-    if std_items:
-        body += "<h2 id=\"std\">Standard library (Xo %s)</h2><ul class=\"mods\">%s</ul>" % (render.esc(std["version"][1:]), std_items)
+    if std_table:
+        title = "Standard library (Xo %s)" % render.esc(std["version"][1:])
+        body += "<h2 id=\"std\"><a href=\"%s\">%s</a></h2>%s" % (render.esc("/std/index.html"), title, std_table)
+        write(site, "std/index.html", render.page(
+            "Standard library (Xo %s)" % std["version"][1:],
+            "<h1>%s</h1><p>Every module of Xo's standard library, with what it is for and its status on "
+            "<a href=\"https://xolang.dev/docs/std-coverage/\">xolang.dev's coverage table</a>.</p>%s" % (title, std_table),
+            "Xo's standard library: every module, its synopsis and its coverage status."))
     body += "<h2 id=\"modules\">Modules</h2><ul class=\"mods\">%s</ul></div>" % ("".join(items) or "<li>none yet</li>")
     base, files = search_index.build(search)
     for name, text in sorted(files.items()):
@@ -893,6 +918,7 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--std-status", default="", help="with --std: each module's coverage status, `xml=Proven term/vt=Solid` (release-all.sh)")
     ap.add_argument("--allow-shrink", action="store_true", help="publish a catalog with fewer modules, versions or no std than it loaded")
     ap.add_argument("--merge-catalog", default="", help="an earlier full catalog.json (a file) to fold into --catalog: a restore")
     ap.add_argument("--advance", action="store_true", help="write the new feed position to --state")
@@ -961,7 +987,11 @@ def main(argv=None):
     r = run_todo(todo, since, build_one, a.max, pos.get("failures", {}))
     touched, failed, last = r["touched"], r["failed"], r["position"]
     if a.std:
-        build_std(tool, a.site, catalog)
+        try:
+            status = parse_std_status(a.std_status)
+        except ValueError as e:
+            ap.error(str(e))
+        build_std(tool, a.site, catalog, status)
     try:
         finish(a.site, catalog, touched, before, a.allow_shrink)
     except CatalogError as e:
