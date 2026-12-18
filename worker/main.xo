@@ -18,6 +18,7 @@ use std/json
 
 const IDX: Bytes = embed("search.bin")
 const LIMIT: Int = 50
+const SYMBLK: Int = 16 // builder/searchpack.py SYMBLK
 
 struct Ix {
   npkg: Int
@@ -54,20 +55,21 @@ struct Ix {
   thoto: Int
   thot: Int
   thott: Int
-  nctri: Int
-  ctrik: Int
-  ctrio: Int
-  ctri: Int
-  ctric: Int
+  scnt: Int
   walk: Int
 }
 
 fn u32(at: Int) -> Int { Int(binary.get_u32_le(IDX, at)) }
 fn arr(base: Int, i: Int) -> Int { u32(base + i * 4) }
+// a u24 array (symbol and entry numbers, offsets under 2^24); the packer
+// pads it so the last element's 4 byte read stays in the section
+fn a3(base: Int, i: Int) -> Int { u32(base + i * 3) % 16777216 }
+// a u16 array (package numbers), padded as a3's
+fn a2(base: Int, i: Int) -> Int { u32(base + i * 2) % 65536 }
 fn sec(n: Int) -> Int { u32(40 + n * 4) }
 
 fn index() -> Ix {
-  Ix{npkg: u32(8), nsym: u32(12), nent: u32(16), ntri: u32(20), nhot: u32(24), pkgs: sec(0), strs: sec(1), ent: sec(2), dlow: sec(3), dup: sec(4), rev: sec(5), sym: sec(6), sparts: sec(7), owners: sec(8), posto: sec(9), post: sec(10), lasto: sec(11), last: sec(12), notlo: sec(13), notl: sec(14), names: sec(15), trik: sec(16), trio: sec(17), tri: sec(18), tric: sec(19), hotk: sec(20), hoto: sec(21), hot: sec(22), hott: sec(23), bytes: sec(24), pairs: sec(25), thoto: sec(26), thot: sec(27), thott: sec(28), nctri: u32(28), ctrik: sec(29), ctrio: sec(30), ctri: sec(31), ctric: sec(32), walk: u32(32)}
+  Ix{npkg: u32(8), nsym: u32(12), nent: u32(16), ntri: u32(20), nhot: u32(24), pkgs: sec(0), strs: sec(1), ent: sec(2), dlow: sec(3), dup: sec(4), rev: sec(5), sym: sec(6), sparts: sec(7), owners: sec(8), posto: sec(9), post: sec(10), lasto: sec(11), last: sec(12), notlo: sec(13), notl: sec(14), names: sec(15), trik: sec(16), trio: sec(17), tri: sec(18), tric: sec(19), hotk: sec(20), hoto: sec(21), hot: sec(22), hott: sec(23), bytes: sec(24), pairs: sec(25), thoto: sec(26), thot: sec(27), thott: sec(28), scnt: sec(29), walk: u32(32)}
 }
 
 // ---- reading in place
@@ -114,8 +116,8 @@ fn range_is(from: Int, to: Int, t: Bytes) -> Bool { to - from == t.len() && at_i
 
 // ---- the dictionary: entry k's lowercase is IDX[efrom(k)..eto(k)]
 
-fn efrom(x: Ix, k: Int) -> Int { x.dlow + arr(x.ent, k) }
-fn eto(x: Ix, k: Int) -> Int { x.dlow + arr(x.ent, k + 1) }
+fn efrom(x: Ix, k: Int) -> Int { x.dlow + a3(x.ent, k) }
+fn eto(x: Ix, k: Int) -> Int { x.dlow + a3(x.ent, k + 1) }
 
 // whether the byte at IDX offset at (in dlow) is upper case as written
 fn upper_at(x: Ix, at: Int) -> Bool {
@@ -187,31 +189,41 @@ fn esuffix(x: Ix, t: Bytes) -> (Int, Int) {
   var hi = x.nent
   while lo < hi {
     let m = (lo + hi) / 2
-    if ercmp(x, arr(x.rev, m), t) < 0 { lo = m + 1 } else { hi = m }
+    if ercmp(x, a3(x.rev, m), t) < 0 { lo = m + 1 } else { hi = m }
   }
   let a = lo
   hi = x.nent
   while lo < hi {
     let m = (lo + hi) / 2
-    if ercmp(x, arr(x.rev, m), t) <= 0 { lo = m + 1 } else { hi = m }
+    if ercmp(x, a3(x.rev, m), t) <= 0 { lo = m + 1 } else { hi = m }
   }
   (a, lo)
 }
 
 // ---- symbols
 
+// the place in sparts of symbol i's parts: its block's base and the
+// counts before it in the block
+fn sfrom(x: Ix, i: Int) -> Int {
+  var at = a3(x.sym, i / SYMBLK)
+  for j in i - i % SYMBLK..i { at += Int(IDX[x.scnt + j]) }
+  at
+}
+
+fn sto(x: Ix, i: Int, from: Int) -> Int { from + Int(IDX[x.scnt + i]) }
+
 // symbol i's name, lowercased and as written
 fn sname(x: Ix, i: Int) -> (Bytes, Bytes) {
   var lo = BytesBuilder.new()
   var or = BytesBuilder.new()
-  let a = arr(x.sym, i)
-  let b = arr(x.sym, i + 1)
+  let a = sfrom(x, i)
+  let b = sto(x, i, a)
   for j in a..b {
     if j > a {
       lo.write_byte(UInt8(46))
       or.write_byte(UInt8(46))
     }
-    let k = arr(x.sparts, j)
+    let k = a3(x.sparts, j)
     for at in efrom(x, k)..eto(x, k) {
       let c = IDX[at]
       lo.write_byte(c)
@@ -251,13 +263,13 @@ fn case_in(x: Ix, pos0: Int, e: Int, t: Bytes, c: Bytes) -> Bool {
 fn classify(x: Ix, i: Int, t: Bytes, t0: Bytes, dot: Bool) -> Int {
   if dot { return classify_dot(x, i, t, t0) }
   // t holds no dot: every test is a test of a part, read in place
-  let a = arr(x.sym, i)
-  let b = arr(x.sym, i + 1)
+  let a = sfrom(x, i)
+  let b = sto(x, i, a)
   var has = false
   var pre = false
   var ex = false
   for j in a..b {
-    let k = arr(x.sparts, j)
+    let k = a3(x.sparts, j)
     let f = efrom(x, k)
     let e = eto(x, k)
     let pos = find_in(f, e, t)
@@ -268,7 +280,7 @@ fn classify(x: Ix, i: Int, t: Bytes, t0: Bytes, dot: Bool) -> Int {
     }
   }
   if !has { return -1 }
-  let kl = arr(x.sparts, b - 1)
+  let kl = a3(x.sparts, b - 1)
   let fl = efrom(x, kl)
   if eto(x, kl) - fl == t.len() && at_is(fl, t) {
     return if case_at(x, fl, t0) { 4 } else { 5 }
@@ -313,7 +325,7 @@ struct Lst {
   b: Int
 }
 
-fn post_of(offs: Int, data: Int, k: Int) -> Lst { Lst{base: data, a: arr(offs, k), b: arr(offs, k + 1)} }
+fn post_of(offs: Int, data: Int, k: Int) -> Lst { Lst{base: data, a: a3(offs, k), b: a3(offs, k + 1)} }
 
 fn total(ls: List[Lst]) -> Int {
   var n = 0
@@ -327,7 +339,7 @@ fn seek(l: Lst, n: Int) -> Int {
   var hi = l.b
   while lo < hi {
     let m = (lo + hi) / 2
-    if arr(l.base, m) < n { lo = m + 1 } else { hi = m }
+    if a3(l.base, m) < n { lo = m + 1 } else { hi = m }
   }
   lo
 }
@@ -351,24 +363,7 @@ fn tri_find_in(keys: Int, nk: Int, key: Int) -> Int {
 // the entries whose lowercase holds piece (3 bytes or more) and, when c
 // is not empty, holds c as written there
 fn ents_any(x: Ix, piece: Bytes, c: Bytes) -> List[Int] {
-  // c's rarest trigram as written that holds an upper case byte, when
-  // it has one, else piece's rarest
-  var cbest = -1
-  var cbestn = 0
-  if c.len() == piece.len() {
-    for j in 0..c.len() - 2 {
-      let u = (c[j] >= UInt8(65) && c[j] <= UInt8(90)) || (c[j + 1] >= UInt8(65) && c[j + 1] <= UInt8(90)) || (c[j + 2] >= UInt8(65) && c[j + 2] <= UInt8(90))
-      if u {
-        let g = tri_find_in(x.ctrik, x.nctri, Int(c[j]) * 65536 + Int(c[j + 1]) * 256 + Int(c[j + 2]))
-        if g < 0 { return [] }
-        let n = arr(x.ctric, g)
-        if cbest < 0 || n < cbestn {
-          cbest = g
-          cbestn = n
-        }
-      }
-    }
-  }
+  // piece's rarest trigram; c's case is checked on each entry
   var best = -1
   var bestn = 0
   for j in 0..piece.len() - 2 {
@@ -383,11 +378,7 @@ fn ents_any(x: Ix, piece: Bytes, c: Bytes) -> List[Int] {
   }
   var out: List[Int] = []
   var at = x.tri + arr(x.trio, best)
-  var end = x.tri + arr(x.trio, best + 1)
-  if cbest >= 0 && cbestn < bestn {
-    at = x.ctri + arr(x.ctrio, cbest)
-    end = x.ctri + arr(x.ctrio, cbest + 1)
-  }
+  let end = x.tri + arr(x.trio, best + 1)
   var k = -1
   while at < end {
     var d = 0
@@ -418,7 +409,7 @@ fn ents_at(x: Ix, piece: Bytes, c: Bytes, pos: Int) -> List[Int] {
   if pos == 3 {
     let (a, b) = esuffix(x, piece)
     for j in a..b {
-      let k = arr(x.rev, j)
+      let k = a3(x.rev, j)
       if c.is_empty() || case_at(x, eto(x, k) - c.len(), c) { out.push(k) }
     }
   } else {
@@ -477,10 +468,10 @@ fn names_list(x: Ix, t: Bytes) -> List[Lst] {
   var hi = x.nsym
   while lo < hi {
     let m = (lo + hi) / 2
-    if slow(x, arr(x.names, m)) < t { lo = m + 1 } else { hi = m }
+    if slow(x, a3(x.names, m)) < t { lo = m + 1 } else { hi = m }
   }
   var b = lo
-  while b < x.nsym && slow(x, arr(x.names, b)) == t { b += 1 }
+  while b < x.nsym && slow(x, a3(x.names, b)) == t { b += 1 }
   [Lst{base: x.names, a: lo, b: b}]
 }
 
@@ -528,9 +519,8 @@ struct Row {
   sym: Int
 }
 
-// how many entries ents_any(t, t0) reads: those of t's rarest trigram,
-// or of t0's rarest as written with an upper case byte; a large number
-// when t is under 3 bytes
+// how many entries ents_any(t, t0) reads: those of t's rarest trigram;
+// a large number when t is under 3 bytes
 fn rare_count(x: Ix, t: Bytes, t0: Bytes) -> Int {
   if t.len() < 3 { return 1 << 40 }
   var best = 1 << 40
@@ -539,15 +529,6 @@ fn rare_count(x: Ix, t: Bytes, t0: Bytes) -> Int {
     if g < 0 { return 0 }
     let n = arr(x.tric, g)
     if n < best { best = n }
-    if t0.len() == t.len() {
-      let u = (t0[j] >= UInt8(65) && t0[j] <= UInt8(90)) || (t0[j + 1] >= UInt8(65) && t0[j + 1] <= UInt8(90)) || (t0[j + 2] >= UInt8(65) && t0[j + 2] <= UInt8(90))
-      if u {
-        let c = tri_find_in(x.ctrik, x.nctri, Int(t0[j]) * 65536 + Int(t0[j + 1]) * 256 + Int(t0[j + 2]))
-        if c < 0 { return 0 }
-        let m = arr(x.ctric, c)
-        if m < best { best = m }
-      }
-    }
   }
   best
 }
@@ -595,10 +576,10 @@ fn fill(x: Ix, key: Int, var got: List[Int], start: Int, t: Bytes, t0: Bytes, do
     var he: List[Int] = []
     var hb: List[Int] = []
     for l in ls {
-      if l.b > l.a && arr(l.base, l.b - 1) >= start {
+      if l.b > l.a && a3(l.base, l.b - 1) >= start {
         var p = l.a
-        if arr(l.base, p) < start { p = seek(l, start) }
-        hv.push(arr(l.base, p))
+        if a3(l.base, p) < start { p = seek(l, start) }
+        hv.push(a3(l.base, p))
         hp.push(p)
         he.push(l.b)
         hb.push(l.base)
@@ -635,7 +616,7 @@ fn fill(x: Ix, key: Int, var got: List[Int], start: Int, t: Bytes, t0: Bytes, do
       let i = hv[0]
       let p = hp[0] + 1
       if p < he[0] {
-        hv[0] = arr(hb[0], p)
+        hv[0] = a3(hb[0], p)
         hp[0] = p
       } else {
         hn -= 1
@@ -746,7 +727,7 @@ fn search(x: Ix, q: Str) -> List[Row] {
           cover = x.nsym // no entry holds t
         } else if arr(x.thoto, best + 1) > arr(x.thoto, best) {
           for j in arr(x.thoto, best)..arr(x.thoto, best + 1) {
-            let i = arr(x.thot, j)
+            let i = a3(x.thot, j)
             if i >= n {
               let c = classify(x, i, t, t0, dot)
               if c >= 6 && got[c].len() < LIMIT { got[c].push(i) }
@@ -764,7 +745,7 @@ fn search(x: Ix, q: Str) -> List[Row] {
         if h >= 0 {
           var last = -1
           for j in arr(x.hoto, h)..arr(x.hoto, h + 1) {
-            let i = arr(x.hot, j)
+            let i = a3(x.hot, j)
             last = i
             if i >= start && g.len() < LIMIT && classify(x, i, t, t0, dot) == key { g.push(i) }
           }
@@ -775,7 +756,7 @@ fn search(x: Ix, q: Str) -> List[Row] {
         g = fill(x, key, g, start, t, t0, dot)
       }
       got[key] = g
-      for i in g { rows.push(Row{key: key, a: i, b: 0, pkg: arr(x.owners, i), sym: i}) }
+      for i in g { rows.push(Row{key: key, a: i, b: 0, pkg: a2(x.owners, i), sym: i}) }
       low += g.len()
     }
   }

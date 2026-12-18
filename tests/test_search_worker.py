@@ -169,23 +169,27 @@ class SearchPackTest(unittest.TestCase):
         self.assertEqual(b[:8], searchpack.MAGIC)
         npkg, nsym = struct.unpack_from("<2I", b, 8)
         self.assertEqual(npkg, len(pkgs))
-        secs = struct.unpack_from("<33I", b, 40)
+        secs = struct.unpack_from("<30I", b, 40)
         self.assertEqual(list(secs), sorted(secs))
         self.assertTrue(all(o % 4 == 0 and o <= len(b) for o in secs))
 
-        def u32(at):
-            return struct.unpack_from("<I", b, at)[0]
+        def a3(base, i):
+            return int.from_bytes(b[base + 3 * i:base + 3 * i + 3], "little")
+
+        def a2(base, i):
+            return int.from_bytes(b[base + 2 * i:base + 2 * i + 2], "little")
         # symbols are numbered in rank order (length, then path); a name its
         # package repeats is left out
-        ent, dlow, sym, sparts, owners = secs[2], secs[3], secs[6], secs[7], secs[8]
+        ent, dlow, sym, sparts, owners, scnt = secs[2], secs[3], secs[6], secs[7], secs[8], secs[29]
         paths = sorted((p["path"] for p in pkgs), key=lambda x: x.encode("utf-16-be"))
         got = []
         for i in range(nsym):
             parts = []
-            for j in range(u32(sym + 4 * i), u32(sym + 4 * i + 4)):
-                k = u32(sparts + 4 * j)
-                parts.append(b[dlow + u32(ent + 4 * k):dlow + u32(ent + 4 * k + 4)].decode())
-            got.append((len(".".join(parts)), paths[u32(owners + 4 * i)].encode("utf-16-be")))
+            at = a3(sym, i // searchpack.SYMBLK) + sum(b[scnt + j] for j in range(i - i % searchpack.SYMBLK, i))
+            for j in range(at, at + b[scnt + i]):
+                k = a3(sparts, j)
+                parts.append(b[dlow + a3(ent, k):dlow + a3(ent, k + 1)].decode())
+            got.append((len(".".join(parts)), paths[a2(owners, i)].encode("utf-16-be")))
         self.assertEqual(got, sorted(got))
         self.assertEqual(nsym, sum(len(set(p.get("symbols") or [])) for p in pkgs))
 

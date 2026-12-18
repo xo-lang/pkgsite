@@ -11,26 +11,32 @@ rank order. A query reads, for each of rank's symbol keys, only the
 postings that can hold that key's rows, merged in rank order until the key
 has its 50 (worker/main.xo).
 
-Layout: magic "XOSRCH02", then 8 counts (npkg nsym nent ntri nhot nctri walk 0),
-then the offsets of 33 sections, every integer a little endian u32:
+Layout: magic "XOSRCH03", then 8 counts (npkg nsym nent ntri nhot 0 walk 0),
+then the offsets of 30 sections, each 4-aligned. Integers are little
+endian: u32 unless marked u24 (3 bytes, the section padded by one byte, so
+the Worker reads each as a u32 masked to 24 bits) or u16 (padded by two).
+Symbol and entry numbers, and offsets into their lists, fit in 24 bits
+(pack raises when one does not); package numbers in 16 (task #2450: the
+Worker was 91% of Cloudflare's 64 MiB with u32s).
 
      0 pkgs     npkg records of 14: path, module, version, summary, lpath,
                 lsummary (offset into strs, length), llen, plen (UTF-16
                 lengths of the lowercase last element and path); packages
                 in path order
      1 strs     their UTF-8
-     2 ent      nent + 1 offsets into dlow
+     2 ent      nent + 1 offsets into dlow (u24)
      3 dlow     the entries lowercased, back to back
      4 dup      a bit for each byte of dlow, set where the entry has it in
                 upper case (names are ASCII: a name that is not fails)
-     5 rev      the entries in the order of their reversed lowercase
-     6 sym      nsym + 1 offsets into sparts
-     7 sparts   each symbol's parts, entry numbers in order
-     8 owners   each symbol's package
-     9 posto, 10 post     entry -> the symbols holding it
-    11 lasto, 12 last     entry -> the symbols whose last part it is
-    13 notlo, 14 notl     entry -> the symbols holding it before the last part
-    15 names    the symbols in the order of their lowercase name
+     5 rev      the entries in the order of their reversed lowercase (u24)
+     6 sym      for every SYMBLK symbols, the offset into sparts of the
+                first one's parts (u24); 29 scnt holds each one's count
+     7 sparts   each symbol's parts, entry numbers in order (u24)
+     8 owners   each symbol's package (u16)
+     9 posto, 10 post     entry -> the symbols holding it (u24)
+    11 lasto, 12 last     entry -> the symbols whose last part it is (u24)
+    13 notlo, 14 notl     entry -> the symbols holding it before the last part (u24)
+    15 names    the symbols in the order of their lowercase name (u24)
     16 trik     ntri trigram keys (b0 << 16 | b1 << 8 | b2), sorted
     17 trio     ntri + 1 offsets into tri; 19 tric: each list's length
     18 tri      for each trigram, the entries whose lowercase holds it, as
@@ -39,29 +45,32 @@ then the offsets of 33 sections, every integer a little endian u32:
                 entries a prefix selects that hold more than HOTN;
                 21 hoto: nhot + 1 offsets into 22 hot
     22 hot      for each, its first symbols in rank order holding one of
-                its entries: min(HOTMAX, max(HOTK, entries / 4)) of them
+                its entries: min(HOTMAX, max(HOTK, entries / 4)) of them (u24)
     23 hott     1 where a hot list stops at HOTK
     24 bytes    256 bits: the bytes of lowercase names
     25 pairs    65536 bits: the byte pairs of lowercase names
     26 thoto    ntri + 1 offsets into 27 thot
     27 thot     for a trigram more than TRIN entries hold, the first TRIK
-                symbols in rank order whose parts hold it (else none)
+                symbols in rank order whose parts hold it (else none) (u24)
     28 thott    1 where a trigram's list stops at TRIK
-    29 ctrik, 30 ctrio, 31 ctri, 32 ctric
-                as trik..tric, for the trigrams as written that hold an
-                upper case byte
+    29 scnt     each symbol's number of parts (u8)
+
+Until task #2450, sections 29 to 32 held the trigrams as written with an
+upper case byte (3.9 MB); a query with upper case now reads its lowercase
+trigram's list and checks the case of each entry.
 """
 
 import heapq
 import struct
 
-MAGIC = b"XOSRCH02"
+MAGIC = b"XOSRCH03"
 WALK = 2048    # symbols every query tests in rank order before any index
 HOTN = 256     # a prefix range of more entries than this gets a hot list
 HOTK = 512
 HOTMAX = 8192  # a range of n entries keeps min(HOTMAX, max(HOTK, n / 4))
 TRIN = 4096    # a trigram held by more entries than this gets a hot list
 TRIK = 1024    # of its first TRIK symbols
+SYMBLK = 16    # symbols per base offset of their parts (worker/main.xo SYMBLK)
 
 
 def _u16(s):
@@ -72,12 +81,37 @@ def _u32s(xs):
     return struct.pack("<%dI" % len(xs), *xs)
 
 
+def _offs(ls):
+    off = [0]
+    for l in ls:
+        off.append(off[-1] + len(l))
+    return off
+
+
+def _u24s(xs):
+    """little endian u24s, then a byte of padding: the Worker reads one
+    as a u32 masked to 24 bits (worker/main.xo a3)"""
+    out = bytearray()
+    for x in xs:
+        if not 0 <= x < 1 << 24:
+            raise ValueError("searchpack: %d does not fit in 24 bits" % x)
+        out += x.to_bytes(3, "little")
+    return bytes(out) + b"\0"
+
+
+def _u16s(xs):
+    """little endian u16s, then two bytes of padding (worker/main.xo a2)"""
+    if any(not 0 <= x < 1 << 16 for x in xs):
+        raise ValueError("searchpack: a value does not fit in 16 bits")
+    return struct.pack("<%dH" % len(xs), *xs) + b"\0\0"
+
+
 def _lists(ls):
     off, flat = [0], []
     for l in ls:
         flat.extend(l)
         off.append(len(flat))
-    return _u32s(off), _u32s(flat)
+    return _u24s(off), _u24s(flat)
 
 
 def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, trimax=TRIK):
@@ -218,28 +252,6 @@ def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, 
                     break
         thot.append(out)
         thott.append(1 if len(out) >= trimax else 0)
-    # case-sensitive trigrams with an upper case byte, as written
-    ctri = {}
-    for k, p in enumerate(ents):
-        b = p.encode()
-        for g in set(b[j:j + 3] for j in range(len(b) - 2)):
-            if any(65 <= c <= 90 for c in g):
-                ctri.setdefault(g, []).append(k)
-    ctrik = sorted(ctri)
-    cdata = bytearray()
-    coff, ccnt = [], []
-    for g in ctrik:
-        coff.append(len(cdata))
-        ccnt.append(len(ctri[g]))
-        prev = -1
-        for x in ctri[g]:
-            d = x - prev
-            prev = x
-            while d >= 128:
-                cdata.append(d & 127 | 128)
-                d >>= 7
-            cdata.append(d)
-    coff.append(len(cdata))
     bits = bytearray(32)
     pairs = bytearray(8192)
     for s in names:
@@ -249,23 +261,36 @@ def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, 
         for j in range(len(b) - 1):
             x = b[j] << 8 | b[j + 1]
             pairs[x >> 3] |= 1 << (x & 7)
-    so, sf = _lists(sparts)
+    _, sf = _lists(sparts)
+    # a symbol's parts: a u24 base every SYMBLK symbols, a u8 count each
+    sbase, scnt, at = [], bytearray(), 0
+    for i, ps in enumerate(sparts):
+        if i % SYMBLK == 0:
+            sbase.append(at)
+        if len(ps) > 255:
+            raise ValueError("searchpack: a symbol of more than 255 parts")
+        scnt.append(len(ps))
+        at += len(ps)
+    so = _u24s(sbase)
     po, pf = _lists(post)
     lo, lf = _lists(last)
     no, nf = _lists(notl)
     ho, hf = _lists(hots)
     to, tf = _lists(thot)
+    # hoto and thoto stay u32 (the Worker reads them with arr)
+    ho = _u32s(_offs(hots))
+    to = _u32s(_offs(thot))
     secs = [
         b"".join(_u32s(r) for r in pk), bytes(strs),
-        _u32s(eoff), bytes(dlow), bytes(dup), _u32s(rev),
-        so, sf, _u32s(owners),
+        _u24s(eoff), bytes(dlow), bytes(dup), _u24s(rev),
+        so, sf, _u16s(owners),
         po, pf, lo, lf, no, nf,
-        _u32s(byname),
+        _u24s(byname),
         _u32s([int.from_bytes(g, "big") for g in trik]), _u32s(toff), bytes(tdata), _u32s(tcnt),
         _u32s(hotk), ho, hf, _u32s(hott),
         bytes(bits), bytes(pairs),
         to, tf, _u32s(thott),
-        _u32s([int.from_bytes(g, "big") for g in ctrik]), _u32s(coff), bytes(cdata), _u32s(ccnt),
+        bytes(scnt),
     ]
     head = len(MAGIC) + 8 * 4 + 4 * len(secs)
     at, starts = head, []
@@ -273,7 +298,7 @@ def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, 
         at = (at + 3) & ~3
         starts.append(at)
         at += len(s)
-    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk) // 2, len(ctrik), walk, 0]) + _u32s(starts))
+    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk) // 2, 0, walk, 0]) + _u32s(starts))
     for st, s in zip(starts, secs):
         out.extend(b"\0" * (st - len(out)))
         out.extend(s)
