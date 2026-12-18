@@ -109,7 +109,7 @@ def compare(pkgs, qs, d):
 
 
 EDGE = ["Client", "client", "CLIENT", "get", "GET", "Get", "x", "X", "a.b", "Bucket.Get", ".", "..", "a..", '"', "'", "%", "_", "%_",
-        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand"]
+        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "\u0391\u03a3", "\u0391\u03a3 x", "x\u0130", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand"]
 
 
 def reference(pkgs, qs, d):

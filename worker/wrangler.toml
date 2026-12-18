@@ -1,0 +1,7 @@
+# The pkg.xolang.org search Worker (xo ADR 0832, step 1b), for wrangler dev
+# and a throwaway deploy: worker.mjs serves core.wasm, the core module of
+# main.xo's wasi:http component with the packed index embedded.
+name = "xo-search-1b-throwaway"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true

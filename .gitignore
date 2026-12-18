@@ -3,3 +3,6 @@ __pycache__/
 /site/
 /work/
 .DS_Store
+worker/core.wasm
+worker/search.bin
+worker/.wrangler/
