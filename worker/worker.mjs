@@ -96,9 +96,19 @@ async function serve(path, method, headers, body) {
   const res = cur.res;
   cur = null;
   const h = new Headers(res.made[res.respFields - H.fields] || []);
-  h.set("x-search-ms", (performance.now() - t0).toFixed(1));
-  h.set("x-start-ms", startMs.toFixed(1)); // instantiation, on an isolate's first request only
-  h.set("x-wasm-bytes", String(mem.buffer.byteLength));
+  const ms = performance.now() - t0;
+  const extra = { worker_ms: +ms.toFixed(1), start_ms: +startMs.toFixed(1), wasm_bytes: mem.buffer.byteLength };
+  for (const [k, v] of Object.entries(extra)) h.set("x-" + k.replace("_", "-"), String(v));
+  // the timings also go in a JSON object answer's body, which every proxy
+  // keeps (production's x- headers did not reach the client). Workers
+  // advance performance.now() only across I/O, so in production these read
+  // 0: the tail log's CPU time is the measure there.
+  if ((h.get("content-type") || "").includes("json") && res.chunks.length) {
+    const text = td.decode(await new Blob(res.chunks).arrayBuffer());
+    if (text.endsWith("}")) {
+      res.chunks = [te.encode(text.slice(0, -1) + "," + JSON.stringify(extra).slice(1))];
+    }
+  }
   return new Response(new Blob(res.chunks), { status: res.status, headers: h });
 }
 

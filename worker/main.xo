@@ -4,151 +4,69 @@
 // page's single-index script ranks (tests/testdata/search_v1.js): six
 // tiers, an exact case match first in each, then length, path and index
 // order, one row per path and symbol, 50 rows. Its answer is
-// {"rows": [[path, module, version, symbol or null, key, summary]...]}.
+// {"rows": [[path, module, version, symbol or null, key, summary]...]}
+// (worker.mjs adds its timings to the object).
+//
+// Symbols are numbered in rank order, so the first 50 symbols of a key in
+// that order are its rows: for each key the search merges, in rank order,
+// only the postings that can hold that key's rows, and stops at 50.
+// WebAssembly copies a slice of Bytes (spec/core.md 3.6), so the index is
+// read in place by offset.
 use std/binary
 use std/http
 use std/json
 
 const IDX: Bytes = embed("search.bin")
 const LIMIT: Int = 50
+const WALK: Int = 2048
 
 struct Ix {
   npkg: Int
   nsym: Int
-  npart: Int
-  nname: Int
+  nent: Int
+  ntri: Int
+  nhot: Int
   pkgs: Int
   strs: Int
-  syms: Int
+  ent: Int
+  dlow: Int
+  dup: Int
+  rev: Int
+  sym: Int
+  sparts: Int
   owners: Int
-  lower: Int
-  upper: Int
+  posto: Int
+  post: Int
+  lasto: Int
+  last: Int
+  notlo: Int
+  notl: Int
   names: Int
-  parts: Int
+  trik: Int
+  trio: Int
+  tri: Int
+  tric: Int
+  hotk: Int
+  hoto: Int
+  hot: Int
+  hott: Int
+  bytes: Int
+  pairs: Int
 }
 
-fn u32(at: Int) -> Int { binary.get_u32_le(IDX, at) }
+fn u32(at: Int) -> Int { Int(binary.get_u32_le(IDX, at)) }
+fn arr(base: Int, i: Int) -> Int { u32(base + i * 4) }
+fn sec(n: Int) -> Int { u32(40 + n * 4) }
 
 fn index() -> Ix {
-  Ix{npkg: u32(8), nsym: u32(12), npart: u32(16), nname: u32(20), pkgs: u32(24), strs: u32(28), syms: u32(32),
-     owners: u32(36), lower: u32(40), upper: u32(44), names: u32(48), parts: u32(52)}
+  Ix{npkg: u32(8), nsym: u32(12), nent: u32(16), ntri: u32(20), nhot: u32(24),
+     pkgs: sec(0), strs: sec(1), ent: sec(2), dlow: sec(3), dup: sec(4), rev: sec(5), sym: sec(6), sparts: sec(7),
+     owners: sec(8), posto: sec(9), post: sec(10), lasto: sec(11), last: sec(12), notlo: sec(13), notl: sec(14),
+     names: sec(15), trik: sec(16), trio: sec(17), tri: sec(18), tric: sec(19), hotk: sec(20), hoto: sec(21),
+     hot: sec(22), hott: sec(23), bytes: sec(24), pairs: sec(25)}
 }
 
-// field f (0 path, 1 module, 2 version, 3 summary, 4 lpath, 5 lsummary) of package p
-fn pstr(x: Ix, p: Int, f: Int) -> Bytes {
-  let r = x.pkgs + p * 56 + f * 8
-  let o = x.strs + u32(r)
-  IDX[o..o + u32(r + 4)]
-}
-
-fn pnum(x: Ix, p: Int, f: Int) -> Int { u32(x.pkgs + p * 56 + 48 + f * 4) }
-
-// where symbol i's lowercased name starts and ends (before its newline), in IDX
-fn sstart(x: Ix, i: Int) -> Int { x.lower + u32(x.syms + i * 4) }
-fn send(x: Ix, i: Int) -> Int { x.lower + u32(x.syms + (i + 1) * 4) - 1 }
-
-fn owner(x: Ix, i: Int) -> Int { u32(x.owners + i * 4) }
-
-// symbol i's name as written: its lowercased bytes, raised where upper says
-fn orig(x: Ix, i: Int) -> Bytes {
-  let s = sstart(x, i)
-  let e = send(x, i)
-  var b = BytesBuilder.with_capacity(e - s)
-  for k in s..e {
-    let at = k - x.lower
-    let c = Int(IDX[k])
-    if (Int(IDX[x.upper + at / 8]) >> (at % 8)) & 1 == 1 {
-      b.write_byte(UInt8(c - 32))
-    } else {
-      b.write_byte(UInt8(c))
-    }
-  }
-  b.freeze()
-}
-
-// the symbol whose name holds the byte at IDX offset at
-fn sym_at(x: Ix, at: Int) -> Int {
-  let rel = at - x.lower
-  var lo = 0
-  var hi = x.nsym
-  while hi - lo > 1 {
-    let m = (lo + hi) / 2
-    if u32(x.syms + m * 4) <= rel { lo = m } else { hi = m }
-  }
-  lo
-}
-
-// the part starting at IDX offset o against t: below 0 when the part
-// orders before t and does not start with it, 0 when it starts with t,
-// above 0 when it orders after
-fn pcmp(o: Int, t: Bytes) -> Int {
-  for j in 0..t.len() {
-    let c = Int(IDX[o + j])
-    if c == 46 || c == 10 { return -1 }
-    let d = Int(t[j])
-    if c < d { return -1 }
-    if c > d { return 1 }
-  }
-  0
-}
-
-// a part starting at o is exactly t (t a prefix of it, and it ends there)
-fn pexact(o: Int, n: Int) -> Bool {
-  let c = Int(IDX[o + n])
-  c == 46 || c == 10
-}
-
-// the range of parts that start with t
-fn prange(x: Ix, t: Bytes) -> (Int, Int) {
-  var lo = 0
-  var hi = x.npart
-  while lo < hi {
-    let m = (lo + hi) / 2
-    if pcmp(x.lower + u32(x.parts + m * 4), t) < 0 { lo = m + 1 } else { hi = m }
-  }
-  let a = lo
-  hi = x.npart
-  while lo < hi {
-    let m = (lo + hi) / 2
-    if pcmp(x.lower + u32(x.parts + m * 4), t) <= 0 { lo = m + 1 } else { hi = m }
-  }
-  (a, lo)
-}
-
-// symbol i's lowercased name against t, as bytes order
-fn ncmp(x: Ix, i: Int, t: Bytes) -> Int {
-  let s = sstart(x, i)
-  let n = send(x, i) - s
-  let k = if n < t.len() { n } else { t.len() }
-  for j in 0..k {
-    let c = Int(IDX[s + j])
-    let d = Int(t[j])
-    if c < d { return -1 }
-    if c > d { return 1 }
-  }
-  if n < t.len() { -1 } else if n > t.len() { 1 } else { 0 }
-}
-
-// the symbols whose lowercased name is t, by the names index
-fn named(x: Ix, t: Bytes) -> List[Int] {
-  var lo = 0
-  var hi = x.nname
-  while lo < hi {
-    let m = (lo + hi) / 2
-    if ncmp(x, u32(x.names + m * 4), t) < 0 { lo = m + 1 } else { hi = m }
-  }
-  var out: List[Int] = []
-  while lo < x.nname && ncmp(x, u32(x.names + lo * 4), t) == 0 {
-    out.push(u32(x.names + lo * 4))
-    lo += 1
-  }
-  out
-}
-
-fn has_dot(t: Bytes) -> Bool { t.contains(".".bytes()) }
-
-// WebAssembly copies a slice of Bytes (spec/core.md 3.6), so the scans
-// below read IDX in place by offset
+// ---- reading in place
 
 // whether IDX[at..at + t.len()] is t
 fn at_is(at: Int, t: Bytes) -> Bool {
@@ -158,76 +76,436 @@ fn at_is(at: Int, t: Bytes) -> Bool {
   true
 }
 
-// the first offset in from..to where t starts in IDX, or -1: short ranges
-// (a name) byte by byte, long ones (the names) with Bytes.find over
-// windows that double while they hold no t, so a run without a match is
-// copied about twice and a match costs a small window
+// the first offset in from..to where t starts in IDX, or -1
 fn find_in(from: Int, to: Int, t: Bytes) -> Int {
   let n = t.len()
-  if to - from < 256 {
-    let c = t[0]
-    var k = from
-    while k <= to - n {
-      if IDX[k] == c && at_is(k, t) { return k }
-      k += 1
-    }
-    return -1
-  }
-  var a = from
-  var w = 1024
-  while a <= to - n {
-    let b = if a + w + n - 1 < to { a + w + n - 1 } else { to }
-    match IDX[a..b].find(t) {
-      Some(k) => return a + k
-      None => {}
-    }
-    a = b - n + 1
-    if w < 1048576 { w = w * 2 }
+  if n == 0 { return from }
+  let c = t[0]
+  var k = from
+  while k <= to - n {
+    if IDX[k] == c && at_is(k, t) { return k }
+    k += 1
   }
   -1
 }
 
-// whether the name written at IDX offsets s..e (lowercased, upper's bits
-// raising it) holds t0 where its lowercased bytes hold t
-fn upper_at(x: Ix, at: Int) -> Bool {
-  let r = at - x.lower
-  (Int(IDX[x.upper + r / 8]) >> (r % 8)) & 1 == 1
+// field f (0 path, 1 module, 2 version, 3 summary, 4 lpath, 5 lsummary) of
+// package p, as IDX offsets; pnum 0 llen, 1 plen
+fn pfrom(x: Ix, p: Int, f: Int) -> Int { x.strs + u32(x.pkgs + p * 56 + f * 8) }
+fn pto(x: Ix, p: Int, f: Int) -> Int { pfrom(x, p, f) + u32(x.pkgs + p * 56 + f * 8 + 4) }
+fn pnum(x: Ix, p: Int, f: Int) -> Int { u32(x.pkgs + p * 56 + 48 + f * 4) }
+fn pstr(x: Ix, p: Int, f: Int) -> Str { IDX[pfrom(x, p, f)..pto(x, p, f)].to_str_lossy() }
+
+// after the last slash of from..to
+fn after_slash(from: Int, to: Int) -> Int {
+  var k = to
+  while k > from {
+    if IDX[k - 1] == UInt8(47) { return k }
+    k -= 1
+  }
+  from
 }
 
-fn exact_at(x: Ix, at: Int, t0: Bytes) -> Bool {
-  for j in 0..t0.len() {
-    let c = Int(IDX[at + j])
-    let o = if upper_at(x, at + j) { c - 32 } else { c }
-    if o != Int(t0[j]) { return false }
+fn range_is(from: Int, to: Int, t: Bytes) -> Bool { to - from == t.len() && at_is(from, t) }
+
+// ---- the dictionary: entry k's lowercase is IDX[efrom(k)..eto(k)]
+
+fn efrom(x: Ix, k: Int) -> Int { x.dlow + arr(x.ent, k) }
+fn eto(x: Ix, k: Int) -> Int { x.dlow + arr(x.ent, k + 1) }
+
+// whether the byte at IDX offset at (in dlow) is upper case as written
+fn upper_at(x: Ix, at: Int) -> Bool {
+  let r = at - x.dlow
+  (Int(IDX[x.dup + r / 8]) >> (r % 8)) & 1 == 1
+}
+
+// whether the entry as written has c at IDX offset at
+fn case_at(x: Ix, at: Int, c: Bytes) -> Bool {
+  for j in 0..c.len() {
+    let b = Int(IDX[at + j])
+    let o = if upper_at(x, at + j) { b - 32 } else { b }
+    if o != Int(c[j]) { return false }
   }
   true
 }
 
-fn holds_exact(x: Ix, s: Int, e: Int, t: Bytes, t0: Bytes) -> Bool {
-  if t0.len() != t.len() { return false } // names are ASCII
-  var k = find_in(s, e, t)
-  while k >= 0 {
-    if exact_at(x, k, t0) { return true }
-    k = find_in(k + 1, e, t)
+// the entry's lowercase against t: below 0 before every entry starting
+// with t, 0 starting with t, above 0 after them
+fn epcmp(x: Ix, k: Int, t: Bytes) -> Int {
+  let a = efrom(x, k)
+  let n = eto(x, k) - a
+  for j in 0..t.len() {
+    if j >= n { return -1 }
+    let c = Int(IDX[a + j])
+    let d = Int(t[j])
+    if c < d { return -1 }
+    if c > d { return 1 }
   }
-  false
+  0
 }
 
-// rank's tier 2 (the whole name or its last part is t) and tier 3 (a part
-// starts with t) for the lowercased name at IDX offsets s..e
-fn tier2(s: Int, e: Int, t: Bytes) -> Bool {
-  let n = t.len()
-  if e - s < n || !at_is(e - n, t) { return false }
-  e - s == n || IDX[e - n - 1] == UInt8(46)
+// the entries whose lowercase starts with t
+fn eprefix(x: Ix, t: Bytes) -> (Int, Int) {
+  var lo = 0
+  var hi = x.nent
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if epcmp(x, m, t) < 0 { lo = m + 1 } else { hi = m }
+  }
+  let a = lo
+  hi = x.nent
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if epcmp(x, m, t) <= 0 { lo = m + 1 } else { hi = m }
+  }
+  (a, lo)
 }
 
-fn tier3(s: Int, e: Int, t: Bytes) -> Bool {
-  if e - s >= t.len() && at_is(s, t) { return true }
-  for k in s..e - t.len() {
-    if IDX[k] == UInt8(46) && at_is(k + 1, t) { return true }
+// the entry's reversed lowercase against reversed t, as epcmp
+fn ercmp(x: Ix, k: Int, t: Bytes) -> Int {
+  let a = efrom(x, k)
+  let e = eto(x, k)
+  let n = e - a
+  let m = t.len()
+  for j in 0..m {
+    if j >= n { return -1 }
+    let c = Int(IDX[e - 1 - j])
+    let d = Int(t[m - 1 - j])
+    if c < d { return -1 }
+    if c > d { return 1 }
   }
-  false
+  0
 }
+
+// the positions in rev of the entries whose lowercase ends with t
+fn esuffix(x: Ix, t: Bytes) -> (Int, Int) {
+  var lo = 0
+  var hi = x.nent
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if ercmp(x, arr(x.rev, m), t) < 0 { lo = m + 1 } else { hi = m }
+  }
+  let a = lo
+  hi = x.nent
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if ercmp(x, arr(x.rev, m), t) <= 0 { lo = m + 1 } else { hi = m }
+  }
+  (a, lo)
+}
+
+// ---- symbols
+
+// symbol i's name, lowercased and as written
+fn sname(x: Ix, i: Int) -> (Bytes, Bytes) {
+  var lo = BytesBuilder.new()
+  var or = BytesBuilder.new()
+  let a = arr(x.sym, i)
+  let b = arr(x.sym, i + 1)
+  for j in a..b {
+    if j > a {
+      lo.write_byte(UInt8(46))
+      or.write_byte(UInt8(46))
+    }
+    let k = arr(x.sparts, j)
+    for at in efrom(x, k)..eto(x, k) {
+      let c = IDX[at]
+      lo.write_byte(c)
+      if upper_at(x, at) { or.write_byte(UInt8(Int(c) - 32)) } else { or.write_byte(c) }
+    }
+  }
+  (lo.freeze(), or.freeze())
+}
+
+// symbol i's lowercase name
+fn slow(x: Ix, i: Int) -> Bytes {
+  let (l, _) = sname(x, i)
+  l
+}
+
+// whether t starts at byte j of b
+fn bat(b: Bytes, j: Int, t: Bytes) -> Bool {
+  if j + t.len() > b.len() { return false }
+  for k in 0..t.len() {
+    if b[j + k] != t[k] { return false }
+  }
+  true
+}
+
+// rank's key (4 to 9) for symbol i, or -1 when the query is not in it
+fn classify(x: Ix, i: Int, t: Bytes, t0: Bytes, dot: Bool) -> Int {
+  let (l, o) = sname(x, i)
+  if !l.contains(t) { return -1 }
+  var ld = -1
+  for j in 0..l.len() {
+    if l[j] == UInt8(46) { ld = j }
+  }
+  if l.len() == t.len() || (l.len() - ld - 1 == t.len() && bat(l, ld + 1, t)) {
+    if l.len() == t.len() || bat(l, ld + 1, t) {
+      let ex = o == t0 || (o.len() > t0.len() && o.ends_with(t0) && Int(o[o.len() - t0.len() - 1]) == 46)
+      return if ex { 4 } else { 5 }
+    }
+  }
+  let ex = o.contains(t0)
+  if !dot {
+    var pre = bat(l, 0, t)
+    var j = 0
+    while !pre && j < l.len() {
+      if l[j] == UInt8(46) && bat(l, j + 1, t) { pre = true }
+      j += 1
+    }
+    if pre { return if ex { 6 } else { 7 } }
+  }
+  if ex { 8 } else { 9 }
+}
+
+// ---- postings lists and their merge in rank order
+
+struct Lst {
+  base: Int
+  a: Int
+  b: Int
+}
+
+fn post_of(offs: Int, data: Int, k: Int) -> Lst { Lst{base: data, a: arr(offs, k), b: arr(offs, k + 1)} }
+
+fn total(ls: List[Lst]) -> Int {
+  var n = 0
+  for l in ls { n += l.b - l.a }
+  n
+}
+
+// the first place in l holding a symbol of n or more
+fn seek(l: Lst, n: Int) -> Int {
+  var lo = l.a
+  var hi = l.b
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if arr(l.base, m) < n { lo = m + 1 } else { hi = m }
+  }
+  lo
+}
+
+// a binary heap of (symbol, list) by symbol over the lists' places
+struct Merge {
+  ls: List[Lst]
+  hv: List[Int]
+  hl: List[Int]
+  pos: List[Int]
+  last: Int
+}
+
+fn heap_down(var m: Merge, k0: Int) -> Merge {
+  var k = k0
+  let n = m.hv.len()
+  while true {
+    let l = 2 * k + 1
+    if l >= n { break }
+    var c = l
+    if l + 1 < n && m.hv[l + 1] < m.hv[l] { c = l + 1 }
+    if m.hv[k] <= m.hv[c] { break }
+    let v = m.hv[k]
+    m.hv[k] = m.hv[c]
+    m.hv[c] = v
+    let w = m.hl[k]
+    m.hl[k] = m.hl[c]
+    m.hl[c] = w
+    k = c
+  }
+  m
+}
+
+fn merge(ls: List[Lst], n: Int) -> Merge {
+  var m = Merge{ls: ls, hv: [], hl: [], pos: [], last: -1}
+  var li = 0
+  for l in ls {
+    let p = seek(l, n)
+    m.pos.push(p)
+    if p < l.b {
+      m.hv.push(arr(l.base, p))
+      m.hl.push(li)
+    }
+    li += 1
+  }
+  var k = m.hv.len() / 2
+  while k > 0 {
+    k -= 1
+    m = heap_down(m, k)
+  }
+  m
+}
+
+// the next symbol in rank order, each once, or -1
+fn merge_next(var m: Merge) -> (Merge, Int) {
+  while m.hv.len() > 0 {
+    let v = m.hv[0]
+    let li = m.hl[0]
+    let p = m.pos[li] + 1
+    m.pos[li] = p
+    if p < m.ls[li].b {
+      m.hv[0] = arr(m.ls[li].base, p)
+    } else {
+      let n = m.hv.len() - 1
+      m.hv[0] = m.hv[n]
+      m.hl[0] = m.hl[n]
+      m.hv.truncate(n)
+      m.hl.truncate(n)
+    }
+    if m.hv.len() > 0 { m = heap_down(m, 0) }
+    if v != m.last {
+      m.last = v
+      return (m, v)
+    }
+  }
+  (m, -1)
+}
+
+// ---- entries holding a piece
+
+fn tri_find(x: Ix, key: Int) -> Int {
+  var lo = 0
+  var hi = x.ntri
+  while lo < hi {
+    let m = (lo + hi) / 2
+    let v = arr(x.trik, m)
+    if v == key { return m }
+    if v < key { lo = m + 1 } else { hi = m }
+  }
+  -1
+}
+
+// the entries whose lowercase holds piece (3 bytes or more) and, when c
+// is not empty, holds c as written there
+fn ents_any(x: Ix, piece: Bytes, c: Bytes) -> List[Int] {
+  var best = -1
+  var bestn = 0
+  for j in 0..piece.len() - 2 {
+    let key = Int(piece[j]) * 65536 + Int(piece[j + 1]) * 256 + Int(piece[j + 2])
+    let g = tri_find(x, key)
+    if g < 0 { return [] }
+    let n = arr(x.tric, g)
+    if best < 0 || n < bestn {
+      best = g
+      bestn = n
+    }
+  }
+  var out: List[Int] = []
+  var at = x.tri + arr(x.trio, best)
+  let end = x.tri + arr(x.trio, best + 1)
+  var k = -1
+  while at < end {
+    var d = 0
+    var sh = 1
+    while true {
+      let b = Int(IDX[at])
+      at += 1
+      d += (b % 128) * sh
+      if b < 128 { break }
+      sh *= 128
+    }
+    k += d
+    let e = eto(x, k)
+    var f = find_in(efrom(x, k), e, piece)
+    var ok = false
+    while f >= 0 && !ok {
+      if c.is_empty() || case_at(x, f, c) { ok = true } else { f = find_in(f + 1, e, piece) }
+    }
+    if ok { out.push(k) }
+  }
+  out
+}
+
+// the entries whose lowercase is (pos 1), starts with (2) or ends with (3)
+// piece, and as written has c there when c is not empty
+fn ents_at(x: Ix, piece: Bytes, c: Bytes, pos: Int) -> List[Int] {
+  var out: List[Int] = []
+  if pos == 3 {
+    let (a, b) = esuffix(x, piece)
+    for j in a..b {
+      let k = arr(x.rev, j)
+      if c.is_empty() || case_at(x, eto(x, k) - c.len(), c) { out.push(k) }
+    }
+  } else {
+    let (a, b) = eprefix(x, piece)
+    for k in a..b {
+      if pos == 1 && eto(x, k) - efrom(x, k) != piece.len() { continue }
+      if c.is_empty() || case_at(x, efrom(x, k), c) { out.push(k) }
+    }
+  }
+  out
+}
+
+// postings holding every symbol of key 8 (exact, as written) or 9 past
+// the walk, the fewest of the ways to look t up; empty and false when
+// there is no way
+fn tier4_lists(x: Ix, t: Bytes, t0: Bytes, exact: Bool) -> (List[Lst], Bool) {
+  let pieces = t.split(".".bytes())
+  let cases = t0.split(".".bytes())
+  var best: List[Lst] = []
+  var found = false
+  var bestn = 0
+  var j = 0
+  for p in pieces {
+    let c = if exact { cases[j] } else { "".bytes() }
+    var ls: List[Lst] = []
+    var ok = !p.is_empty()
+    if ok && pieces.len() == 1 {
+      if p.len() < 3 {
+        ok = false
+      } else {
+        for k in ents_any(x, p, c) { ls.push(post_of(x.posto, x.post, k)) }
+      }
+    } else if ok {
+      let pos = if j == 0 { 3 } else if j == pieces.len() - 1 { 2 } else { 1 }
+      for k in ents_at(x, p, c, pos) {
+        if j < pieces.len() - 1 { ls.push(post_of(x.notlo, x.notl, k)) } else { ls.push(post_of(x.posto, x.post, k)) }
+      }
+    }
+    if ok {
+      let n = total(ls)
+      if !found || n < bestn {
+        best = ls
+        bestn = n
+        found = true
+      }
+    }
+    j += 1
+  }
+  (best, found)
+}
+
+// the symbols whose lowercase name is t, as one list (names sorts by
+// lowercase name, then number)
+fn names_list(x: Ix, t: Bytes) -> List[Lst] {
+  var lo = 0
+  var hi = x.nsym
+  while lo < hi {
+    let m = (lo + hi) / 2
+    if slow(x, arr(x.names, m)) < t { lo = m + 1 } else { hi = m }
+  }
+  var b = lo
+  while b < x.nsym && slow(x, arr(x.names, b)) == t { b += 1 }
+  [Lst{base: x.names, a: lo, b: b}]
+}
+
+fn hot_find(x: Ix, t: Bytes) -> Int {
+  if t.len() > 3 { return -1 }
+  var key = t.len() * 16777216
+  if t.len() > 0 { key += Int(t[0]) * 65536 }
+  if t.len() > 1 { key += Int(t[1]) * 256 }
+  if t.len() > 2 { key += Int(t[2]) }
+  var lo = 0
+  var hi = x.nhot
+  while lo < hi {
+    let m = (lo + hi) / 2
+    let v = arr(x.hotk, m)
+    if v == key { return m }
+    if v < key { lo = m + 1 } else { hi = m }
+  }
+  -1
+}
+
+fn bit(base: Int, n: Int) -> Bool { (Int(IDX[base + n / 8]) >> (n % 8)) & 1 == 1 }
 
 // t lowered as JavaScript's toLowerCase: Unicode's full mapping, whose two
 // differences from Rune.to_lower (Go's simple mapping) are U+0130 (to "i"
@@ -235,7 +513,8 @@ fn tier3(s: Int, e: Int, t: Bytes) -> Bool {
 fn js_lower(s: Str) -> Str {
   let rs = s.runes()
   var b = StrBuilder.new()
-  for (k, r) in rs.indexed() {
+  var k = 0
+  for r in rs {
     if r == '\u{130}' {
       b.write("i\u{307}")
     } else if r == '\u{3a3}' && k > 0 && rs[k - 1].is_letter() && !(k + 1 < rs.len() && rs[k + 1].is_letter()) {
@@ -243,6 +522,7 @@ fn js_lower(s: Str) -> Str {
     } else {
       b.write("${r.to_lower()}")
     }
+    k += 1
   }
   b.freeze()
 }
@@ -255,118 +535,114 @@ struct Row {
   sym: Int
 }
 
-fn search(q: Str) -> List[Row] {
+// the symbols of key past start, from the postings that hold them all
+// (found) or else by walking on
+fn fill(x: Ix, key: Int, var got: List[Int], start: Int, t: Bytes, t0: Bytes, dot: Bool) -> List[Int] {
+  let exact = key == 4 || key == 6 || key == 8
+  var ls: List[Lst] = []
+  var found = true
+  if key == 4 || key == 5 {
+    if dot {
+      ls = names_list(x, t)
+    } else {
+      let (a, b) = eprefix(x, t)
+      for k in a..b {
+        if eto(x, k) - efrom(x, k) == t.len() && case_at(x, efrom(x, k), t0) == exact {
+          ls.push(post_of(x.lasto, x.last, k))
+        }
+      }
+    }
+  } else if key == 6 || key == 7 {
+    let (a, b) = eprefix(x, t)
+    for k in a..b { ls.push(post_of(x.posto, x.post, k)) }
+    if exact && ls.len() > 64 {
+      let (alt, ok) = tier4_lists(x, t, t0, true)
+      if ok && total(alt) < total(ls) { ls = alt }
+    }
+  } else {
+    let (l4, ok) = tier4_lists(x, t, t0, exact)
+    ls = l4
+    found = ok
+  }
+  if found {
+    var m = merge(ls, start)
+    while got.len() < LIMIT {
+      let (m2, i) = merge_next(m)
+      m = m2
+      if i < 0 { break }
+      if classify(x, i, t, t0, dot) == key { got.push(i) }
+    }
+  } else {
+    var i = start
+    while i < x.nsym && got.len() < LIMIT {
+      if classify(x, i, t, t0, dot) == key { got.push(i) }
+      i += 1
+    }
+  }
+  got
+}
+
+fn search(x: Ix, q: Str) -> List[Row] {
   let t0s = q.trim()
   if t0s.is_empty() { return [] }
-  let x = index()
   let t0 = t0s.bytes()
   let t = js_lower(t0s).bytes()
-  // a name is one line: a query with a newline matches packages only
-  // (and the names are ASCII: a query that is not matches packages only)
-  var ascii = true
-  for c in t { if Int(c) >= 128 { ascii = false } }
-  let syms = ascii && !t.contains("\n".bytes())
   var rows: List[Row] = []
-  var low = 0 // rows of a key below 8
+  var low = 0 // rows of a key under 4
   for p in 0..x.npkg {
-    let lp = pstr(x, p, 4)
-    let ll = match lp.rfind("/".bytes()) {
-      Some(i) => lp[i + 1..]
-      None => lp
-    }
-    if ll == t {
-      let path = pstr(x, p, 0)
-      let last = match path.rfind("/".bytes()) {
-        Some(i) => path[i + 1..]
-        None => path
-      }
-      rows.push(Row{key: if last == t0 { 0 } else { 1 }, a: pnum(x, p, 0), b: p, pkg: p, sym: -1})
+    let lpf = pfrom(x, p, 4)
+    let lpt = pto(x, p, 4)
+    if range_is(after_slash(lpf, lpt), lpt, t) {
+      let pf = pfrom(x, p, 0)
+      let pt = pto(x, p, 0)
+      rows.push(Row{key: if range_is(after_slash(pf, pt), pt, t0) { 0 } else { 1 }, a: pnum(x, p, 0), b: p, pkg: p, sym: -1})
       low += 1
-    } else if lp.contains(t) {
-      rows.push(Row{key: if pstr(x, p, 0).contains(t0) { 2 } else { 3 }, a: pnum(x, p, 1), b: p, pkg: p, sym: -1})
+    } else if find_in(lpf, lpt, t) >= 0 {
+      rows.push(Row{key: if find_in(pfrom(x, p, 0), pto(x, p, 0), t0) >= 0 { 2 } else { 3 }, a: pnum(x, p, 1), b: p, pkg: p, sym: -1})
       low += 1
     }
-    if pstr(x, p, 5).contains(t) {
+    if find_in(pfrom(x, p, 5), pto(x, p, 5), t) >= 0 {
       rows.push(Row{key: 11, a: pnum(x, p, 1), b: p, pkg: p, sym: -1})
     }
   }
-  // tier 2
-  var t2: List[Int] = []
-  if !syms {
-  } else if has_dot(t) {
-    t2 = named(x, t)
-  } else {
-    let (a, b) = prange(x, t)
-    for k in a..b {
-      let o = x.lower + u32(x.parts + k * 4)
-      if pexact(o, t.len()) && Int(IDX[o + t.len()]) == 10 { t2.push(sym_at(x, o)) }
-    }
+  // a name is one line of ASCII made of bytes and byte pairs the names have
+  var syms = true
+  for j in 0..t.len() {
+    let v = Int(t[j])
+    if v >= 128 || v == 10 || (v != 46 && !bit(x.bytes, v)) { syms = false }
+    if syms && j + 1 < t.len() && !bit(x.pairs, v * 256 + Int(t[j + 1])) { syms = false }
   }
-  t2 = t2.sort()
-  var n4 = 0
-  var n5 = 0
-  for i in t2 {
-    let name = orig(x, i)
-    let exact = name == t0 || (name.len() > t0.len() && name.ends_with(t0) && Int(name[name.len() - t0.len() - 1]) == 46)
-    if exact && n4 < LIMIT {
-      rows.push(Row{key: 4, a: i, b: 0, pkg: owner(x, i), sym: i})
-      n4 += 1
-    } else if !exact && n5 < LIMIT {
-      rows.push(Row{key: 5, a: i, b: 0, pkg: owner(x, i), sym: i})
-      n5 += 1
-    }
-  }
-  low += n4 + n5
-  // tier 3: no part holds a dot
-  if syms && !has_dot(t) {
-    let (a, b) = prange(x, t)
-    var c3: List[Int] = []
-    for k in a..b {
-      c3.push(sym_at(x, x.lower + u32(x.parts + k * 4)))
-    }
-    c3 = c3.sort()
-    var n6 = 0
-    var n7 = 0
-    var prev = -1
-    for i in c3 {
-      if n6 >= LIMIT && n7 >= LIMIT { break }
-      if i == prev { continue }
-      prev = i
-      let (_, in2) = t2.binary_search(i)
-      if in2 { continue }
-      if holds_exact(x, sstart(x, i), send(x, i), t, t0) {
-        if n6 < LIMIT {
-          rows.push(Row{key: 6, a: i, b: 0, pkg: owner(x, i), sym: i})
-          n6 += 1
-        }
-      } else if n7 < LIMIT {
-        rows.push(Row{key: 7, a: i, b: 0, pkg: owner(x, i), sym: i})
-        n7 += 1
-      }
-    }
-    low += n6 + n7
-  }
-  // tier 4: the names in rank order, until key 8 has its 50 rows
   if syms && low < LIMIT {
-    var pos = x.lower
-    var n8 = 0
-    var n9 = 0
-    let dot = has_dot(t)
-    while n8 < LIMIT {
-      let k = find_in(pos, x.upper, t)
-      if k < 0 { break }
-      let i = sym_at(x, k)
-      let s = sstart(x, i)
-      let e = send(x, i)
-      pos = e + 1
-      if tier2(s, e, t) || (!dot && tier3(s, e, t)) { continue }
-      if holds_exact(x, s, e, t, t0) {
-        rows.push(Row{key: 8, a: i, b: 0, pkg: owner(x, i), sym: i})
-        n8 += 1
-      } else if n9 < LIMIT && low + n8 < LIMIT {
-        rows.push(Row{key: 9, a: i, b: 0, pkg: owner(x, i), sym: i})
-        n9 += 1
+    let dot = t.contains(".".bytes())
+    // the first symbols in rank order feed every key
+    var got: List[List[Int]] = []
+    for _ in 0..10 { got.push([]) }
+    let n = if WALK < x.nsym { WALK } else { x.nsym }
+    for i in 0..n {
+      let c = classify(x, i, t, t0, dot)
+      if c >= 4 && got[c].len() < LIMIT { got[c].push(i) }
+    }
+    for key in 4..10 {
+      if low >= LIMIT { break }
+      var g = got[key]
+      var start = n
+      if g.len() < LIMIT && !dot && (key == 6 || key == 7) {
+        let h = hot_find(x, t)
+        if h >= 0 {
+          for j in arr(x.hoto, h)..arr(x.hoto, h + 1) {
+            let i = arr(x.hot, j)
+            if i >= start { start = i + 1 }
+            if i >= n && g.len() < LIMIT && classify(x, i, t, t0, dot) == key { g.push(i) }
+          }
+          if arr(x.hott, h) == 0 { start = x.nsym }
+        }
       }
+      if g.len() < LIMIT && start < x.nsym && !(dot && (key == 6 || key == 7)) {
+        g = fill(x, key, g, start, t, t0, dot)
+      }
+      got[key] = g
+      for i in g { rows.push(Row{key: key, a: i, b: 0, pkg: arr(x.owners, i), sym: i}) }
+      low += g.len()
     }
   }
   rows = rows.sort_by(fn(r: Row) -> (Int, Int, Int) { (r.key, r.a, r.b) })
@@ -390,14 +666,19 @@ fn answer(q: Str) -> Str {
   w.object_start()
   w.key("rows")
   w.array_start()
-  for r in search(q) {
+  for r in search(x, q) {
     w.array_start()
-    w.str(pstr(x, r.pkg, 0).to_str_lossy())
-    w.str(pstr(x, r.pkg, 1).to_str_lossy())
-    w.str(pstr(x, r.pkg, 2).to_str_lossy())
-    if r.sym < 0 { w.null() } else { w.str(orig(x, r.sym).to_str_lossy()) }
+    w.str(pstr(x, r.pkg, 0))
+    w.str(pstr(x, r.pkg, 1))
+    w.str(pstr(x, r.pkg, 2))
+    if r.sym < 0 {
+      w.null()
+    } else {
+      let (_, o) = sname(x, r.sym)
+      w.str(o.to_str_lossy())
+    }
     w.int(r.key)
-    w.str(pstr(x, r.pkg, 3).to_str_lossy())
+    w.str(pstr(x, r.pkg, 3))
     w.array_end()
   }
   w.array_end()
