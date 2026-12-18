@@ -1,20 +1,12 @@
-"""The sharded search index (builder/search.py, task #1219) ranks exactly as
-the single search/index.json did: tests/search_compare.js runs the old
-script (tests/testdata/search_v1.js, the script before #1219) and the new
-one (build.SEARCH_SCRIPT) under node on the same queries and compares the
-rows they show. The synthetic index uses a small shard limit, gram limit,
-page and chunk so every path is taken: split shards, the q/ answers, and
-under x/ extended grams, lists of several pages and many chunks. PKGSITE_SEARCH_INDEX=FILE (a published
-search/index.json) runs the same comparison on that index with the real
-limit and checks a typical first search fetches under 1 MB.
-
-The same queries run against the search Worker (worker/main.xo, xo ADR
-0832 step 1b), whose /search?q= answers {"rows": [[path, module, version,
-symbol or null, key, summary]...]} from the index builder/searchpack.py
-packs into it: built from the fixture with xo and run under node
-(tests/worker_run.mjs) when an xo is at hand, and deployed when
-PKGSITE_SEARCH_URL names it. It must give rank's rows of the single-index
-script exactly (tests/search_rank.js)."""
+"""The search Worker (worker/main.xo, xo ADR 0832; decisions/0004) answers
+/search?q= with {"rows": [[path, module, version, symbol or null, key,
+summary]...]} from the index builder/searchpack.py packs into it, and must
+give exactly the rows of the single-index script (tests/testdata/search_v1.js,
+run by tests/search_rank.js): built from a fixture with xo and run under
+node (tests/worker_run.mjs) when an xo is at hand (PKGSITE_XO or on PATH),
+and deployed when PKGSITE_SEARCH_URL names it (https://pkg.xolang.org/api
+for the live one) (with PKGSITE_SEARCH_INDEX, a
+package list as builder.build packs it, for a Worker packed from that)."""
 
 import json
 import os
@@ -24,14 +16,13 @@ import subprocess
 import sys
 import tempfile
 import struct
-import time
 import unittest
 import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from builder import build, search, searchpack  # noqa: E402
+from builder import searchpack  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORDS = ["account", "acc", "client", "create", "createbucket", "bucket", "get", "get_object", "list", "len", "map",
@@ -87,29 +78,6 @@ def queries(pkgs, seed=7):
     return sorted(qs)
 
 
-def compare(pkgs, qs, d):
-    base, files = search.build(pkgs)
-    for name, text in files.items():
-        p = os.path.join(d, "search", name)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(text)
-    with open(os.path.join(d, "index.json"), "w", encoding="utf-8") as f:
-        json.dump({"schema": 1, "packages": pkgs}, f)
-    with open(os.path.join(d, "queries.json"), "w", encoding="utf-8") as f:
-        json.dump(qs, f)
-    s = build.SEARCH_SCRIPT.replace("@SEARCH@", base)
-    with open(os.path.join(d, "new.js"), "w", encoding="utf-8") as f:
-        f.write(s[s.index("<script>") + len("<script>"):s.rindex("</script>")])
-    r = subprocess.run(["node", "--max-old-space-size=8192", os.path.join(HERE, "search_compare.js"),
-                        os.path.join(HERE, "testdata", "search_v1.js"), os.path.join(d, "new.js"),
-                        os.path.join(d, "index.json"), os.path.join(d, "search"), os.path.join(d, "queries.json")],
-                       capture_output=True, text=True, timeout=3000)
-    if r.returncode != 0:
-        raise AssertionError(r.stderr[-2000:])
-    return base, files, json.loads(r.stdout)
-
-
 EDGE = ["Client", "client", "CLIENT", "get", "GET", "Get", "x", "X", "a.b", "Bucket.Get", ".", "..", "a..", '"', "'", "%", "_", "%_",
         "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "\u0391\u03a3", "\u0391\u03a3 x", "x\u0130", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand",
         # spanning a dot: a part's end, whole middle parts, the next part's start
@@ -145,7 +113,10 @@ def differ(want, got_for):
 
 
 def worker_rows(base, q):
-    with urllib.request.urlopen(base.rstrip("/") + "/search?q=" + urllib.parse.quote(q, safe=""), timeout=60) as r:
+    # the zone answers Python-urllib's default User-Agent with 403
+    req = urllib.request.Request(base.rstrip("/") + "/search?q=" + urllib.parse.quote(q, safe=""),
+                                 headers={"User-Agent": "pkgsite-tests"})
+    with urllib.request.urlopen(req, timeout=60) as r:
         return [tuple(x) for x in json.load(r)["rows"]]
 
 
@@ -167,21 +138,9 @@ def worker_answers(pkgs, qs, d, **limits):
                        capture_output=True, text=True, timeout=1200)
     if r.returncode != 0:
         raise AssertionError("xo build: " + (r.stdout + r.stderr)[-2000:])
-    # the component's first section is its core module: after the 8 byte
-    # header and the section id, a LEB128 size, then the module
-    with open(comp, "rb") as f:
-        b = f.read()
-    i, n, sh = 9, 0, 0
-    while True:
-        c = b[i]
-        i += 1
-        n |= (c & 127) << sh
-        sh += 7
-        if c < 128:
-            break
     core = os.path.join(d, "core.wasm")
-    with open(core, "wb") as f:
-        f.write(b[i:i + n])
+    with open(comp, "rb") as f, open(core, "wb") as g:
+        g.write(searchpack.core_module(f.read()))
     qf = os.path.join(d, "worker-queries.json")
     with open(qf, "w", encoding="utf-8") as f:
         json.dump(qs, f)
@@ -230,6 +189,16 @@ class SearchPackTest(unittest.TestCase):
         self.assertEqual(got, sorted(got))
         self.assertEqual(nsym, sum(len(set(p.get("symbols") or [])) for p in pkgs))
 
+    def test_core_module(self):
+        # a size over 127 takes two LEB128 bytes
+        core = b"\0asm\x01\0\0\0" + bytes(range(200))
+        comp = b"\0asm\x0d\0\x01\0" + b"\x01" + bytes([len(core) & 127 | 128, len(core) >> 7]) + core + b"\x07\x01\0"
+        self.assertEqual(searchpack.core_module(comp), core)
+        with self.assertRaises(ValueError):
+            searchpack.core_module(comp[:30])
+        with self.assertRaises(ValueError):
+            searchpack.core_module(b"PK\3\4" + comp[4:])
+
     def test_pack_refuses_a_name_that_is_not_ascii(self):
         pkgs = fixture()
         pkgs[0]["symbols"] = ["caf\u00e9"]
@@ -270,72 +239,6 @@ class SearchWorkerTest(unittest.TestCase):
             want = reference(pkgs, qs, d)
         base = os.environ["PKGSITE_SEARCH_URL"]
         self.assertEqual(differ(want, lambda q: worker_rows(base, q))[:3], [])
-
-
-@unittest.skipUnless(shutil.which("node"), "needs node")
-class SearchShardsTest(unittest.TestCase):
-    SMALL = {"LIMIT": 1500, "EXT": 60, "PAGE": 16, "CH": 8}
-
-    def setUp(self):
-        # split the synthetic index's shards, extend its grams, page its lists
-        self.saved = {k: getattr(search, k) for k in self.SMALL}
-        for k, v in self.SMALL.items():
-            setattr(search, k, v)
-
-    def tearDown(self):
-        for k, v in self.saved.items():
-            setattr(search, k, v)
-
-    def test_ranking_matches_the_single_index(self):
-        pkgs = fixture()
-        with tempfile.TemporaryDirectory() as d:
-            base, files, out = compare(pkgs, queries(pkgs), d)
-        self.assertEqual(out["mismatches"], [], "rows differ from the single index")
-        b = json.loads(files[base])
-        self.assertTrue(b["split"], "no shard split: lower LIMIT")
-        used = set(n.split("/")[0].split(".")[0] for _, _, names in out["fetched"] for n in names)
-        self.assertLessEqual({"p", "q", "x"}, used, "a path was not taken")
-        names = set(n for _, _, ns in out["fetched"] for n in ns)
-        self.assertTrue(any(n.split("/")[2] == "g" and len(n.split("/")[3].split(".")[0]) > 3 for n in names if n.startswith("x/")),
-                        "no extended gram read: lower EXT")
-        self.assertTrue(any(n.startswith("x/") and n.endswith(".2.js") for n in names), "no third page read: lower PAGE")
-
-    def test_names_carry_the_content_hash(self):
-        pkgs = fixture()
-        base, files = search.build(pkgs)
-        self.assertEqual(search.build(pkgs), (base, files), "the build is not deterministic")
-        pkgs[3]["symbols"] = pkgs[3]["symbols"] + ["Zzzq.brand_new_symbol"]
-        base2, files2 = search.build(pkgs)
-        self.assertNotEqual(base, base2)
-        # x/ is one generation: a symbol renumbers the IDs after it
-        same = set(n for n in files if not n.startswith("x/")) & set(files2)
-        self.assertGreater(len(same), len([n for n in files if not n.startswith("x/")]) * 3 // 4,
-                           "one new symbol renamed most p/ and q/ files")
-        for n in same:
-            self.assertEqual(files[n], files2[n])
-        xs = set(n.split("/")[1] for n in files if n.startswith("x/"))
-        self.assertEqual(len(xs), 1)
-        self.assertEqual(json.loads(files[base])["x"]["h"], xs.pop())
-        for n in files:
-            self.assertRegex(n, r"^(base\.[0-9a-f]{16}|[pq]/[a-z0-9_~]+\.[0-9a-f]{12}"
-                                r"|x/[0-9a-f]{12}/(d/[a-z0-9_~]{2}|g/[a-z0-9_~]{3,}\.[0-9]+|c/[0-9]+))\.js$")
-
-
-@unittest.skipUnless(shutil.which("node") and os.environ.get("PKGSITE_SEARCH_INDEX"), "needs node and PKGSITE_SEARCH_INDEX")
-class LiveIndexTest(unittest.TestCase):
-    def test_live_index(self):
-        with open(os.environ["PKGSITE_SEARCH_INDEX"], encoding="utf-8") as f:
-            pkgs = json.load(f)["packages"]
-        qs = sorted(set(queries(pkgs, 1219) + TYPICAL))
-        with tempfile.TemporaryDirectory() as d:
-            _, _, out = compare(pkgs, qs, d)
-        self.assertEqual(out["mismatches"][:3], [], "%d queries differ" % len(out["mismatches"]))
-        sizes = {q: n for q, n, _ in out["fetched"]}
-        over = sorted((sizes[q], q) for q in TYPICAL if sizes[q] >= 1 << 20)
-        self.assertEqual(over, [], "a typical first search fetched 1 MB or more")
-        allq = sorted(n for _, n, _ in out["fetched"])
-        print("live index: %d queries, first search median %d bytes, p90 %d, under 1 MB %d" % (
-            len(allq), allq[len(allq) // 2], allq[len(allq) * 9 // 10], sum(1 for n in allq if n < 1 << 20)))
 
 
 if __name__ == "__main__":

@@ -100,32 +100,33 @@ exists and no page repeats an id; width.mjs reports any page wider than a
     /std/<name>@<xo version>/index.html
     /_doc/<module>/@v/<version>.json        the version's doc record (stage a)
     /catalog.json
-    /search/base.HASH.js                    the search index's base (packages, file names);
-                                            the home page fetches it only when search is
-                                            used (focus, typing, /, ?q=)
-    /search/{p,q}/KEY.HASH.js, x/H/...  shards a query fetches (builder/search.py);
-                                            named by content hash, cached for a year
+    /api/search?q=QUERY                     the search Worker's answer (not a file; below)
 
 Symbols are anchored by their exact name (`#Client.get`).
 
-The search index layout is decision
-[0003](decisions/0003-sharded-search-index.md).
+Search is one Worker (decision [0004](decisions/0004-search-worker.md),
+xo ADR 0832): builder/searchpack.py packs the search index into one file
+(symbols in rank order over a dictionary of their parts, rank-order
+postings, trigram and hot-list tables) that worker/main.xo, an Xo
+`wasi:http` component, embeds and answers `/search?q=` from, ranked as the
+single-index script ranked (tests/testdata/search_v1.js). worker/worker.mjs
+serves the component's core module; worker/live.mjs maps
+`/api/search` to it, in the Worker `xo-search` on the route
+`pkg.xolang.org/api/search*` (worker/wrangler.prod.toml; Cloudflare route
+patterns cannot name a query string, so a `/search` route never saw
+`/search?q=`). The home page's script asks `/api/search?q=` once a query
+is typed. worker/wrangler.toml is the local `wrangler dev` config. `builder.build
+--search-pack FILE` writes the pack, and build.yml's search-worker job
+builds and deploys it after each publish. By hand:
 
-Search in one Worker (xo ADR 0832 step 1b): builder/searchpack.py packs
-the search index into one file (symbols in rank order over a dictionary
-of their parts, rank-order postings, trigram and hot-list tables) that
-worker/main.xo, an Xo `wasi:http` component, embeds and answers
-`/search?q=` from, ranked as the home page's script ranks.
-worker/worker.mjs serves its core module in a Worker. To build it:
-
-    python3 -E -s -m builder.searchpack search/index.json worker/search.bin
+    python3 -E -s -m builder.build ... --search-pack worker/search.bin
     cd worker && xo build --targets=wasip2/wasm -o search.wasm .
+    cd .. && python3 -E -s -m builder.searchpack --core worker/search.wasm worker/core.wasm
+    cd worker && npx wrangler deploy -c wrangler.prod.toml
 
-and take core.wasm, the component's first section (tests/test_search_shards.py's
-`worker_answers` shows how). tests/test_search_shards.py runs the same
-queries against the static shards, against the Worker built from its
-fixture under node (needs xo on PATH or `PKGSITE_XO`), and against a
-deployed Worker when `PKGSITE_SEARCH_URL` names it.
+tests/test_search_worker.py runs the Worker built from a fixture under
+node (needs xo on PATH or `PKGSITE_XO`) and a deployed Worker when
+`PKGSITE_SEARCH_URL` names it (`https://pkg.xolang.org/api` for the live one), against the single-index ranking.
 
 ## Running it locally
 

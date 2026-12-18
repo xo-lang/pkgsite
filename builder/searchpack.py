@@ -280,9 +280,37 @@ def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, 
     return bytes(out)
 
 
+def core_module(component):
+    """The core module of a wasi:http component xo builds (worker/main.xo):
+    its first section, after the 8 byte header and the section id, a LEB128
+    size, then the module. worker/worker.mjs runs it."""
+    if component[:4] != b"\0asm" or len(component) < 10:
+        raise ValueError("not a WebAssembly component")
+    i, n, sh = 9, 0, 0
+    while True:
+        c = component[i]
+        i += 1
+        n |= (c & 127) << sh
+        sh += 7
+        if c < 128:
+            break
+    if component[i:i + 4] != b"\0asm" or i + n > len(component):
+        raise ValueError("the component's first section is not a core module")
+    return component[i:i + n]
+
+
 if __name__ == "__main__":
+    # python3 -m builder.searchpack INDEX.json OUT.bin: pack a package list
+    # python3 -m builder.searchpack --core COMPONENT.wasm OUT.wasm: its core module
     import json
     import sys
+    if sys.argv[1] == "--core":
+        with open(sys.argv[2], "rb") as f:
+            core = core_module(f.read())
+        with open(sys.argv[3], "wb") as f:
+            f.write(core)
+        print("searchpack: core module %d bytes" % len(core))
+        sys.exit(0)
     with open(sys.argv[1], encoding="utf-8") as f:
         data = pack(json.load(f)["packages"])
     with open(sys.argv[2], "wb") as f:

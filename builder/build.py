@@ -15,7 +15,7 @@ package with no network, and writes:
     site/<path>/versions.html                 its versions
     site/std/<name>@<xo version>/index.html   std (--std)
     site/_doc/<path>/@v/<version>.json        its doc record (stage a; see --rebuild)
-    site/index.html, site/catalog.json, site/search/ (the search index, builder/search.py)
+    site/index.html, site/catalog.json (search: --search-pack, decisions/0004)
 
 The catalog (what earlier runs built) comes from --catalog, normally the
 published site's catalog.json, so a run renders only new versions but its
@@ -38,7 +38,7 @@ import urllib.request
 from . import license as lic
 from . import paths
 from . import render
-from . import search as search_index
+from . import searchpack
 from . import xotool
 
 FEED_MAX = 2000
@@ -441,7 +441,7 @@ def write_part(site, name, part):
     write(site, "%s/%s.json" % (PARTS, name), json.dumps(part, sort_keys=True, separators=(",", ":")))
 
 
-def finish_parts(site, catalog, before=None, allow_shrink=False):
+def finish_parts(site, catalog, before=None, allow_shrink=False, search_pack=None):
     """Folds every shard's catalog part (site/_parts/*.json) into catalog,
     removes the parts and writes the catalog wide pages (finish). Returns
     the modules touched."""
@@ -460,7 +460,7 @@ def finish_parts(site, catalog, before=None, allow_shrink=False):
         os.remove(os.path.join(d, name))
     if os.path.isdir(d):
         os.rmdir(d)
-    finish(site, catalog, touched, before, allow_shrink)
+    finish(site, catalog, touched, before, allow_shrink, search_pack)
     return touched
 
 
@@ -576,16 +576,14 @@ def build_std(tool, site, catalog, status=None, synopses=None):
 
 
 # The index's search box: hidden until the script runs, so with scripts
-# off the page is the full list. The script reads the search index's files
-# (builder/search.py; @SEARCH@ is its base file's name) and ranks a
-# package's name over its symbols' names over its summary, exactly as the
-# single search/index.json did (tests/test_search_shards.py). It fetches
-# the index only when search is used (the box's focus, typing,
-# `/`, or a ?q= link), never on a plain page load: the index is over 20 MB,
-# and fetched on every load it held the page's header links in the
-# owner's Chrome (task #1217). Sharded (task #1219), a first search
-# fetches the base file (about 45 KB compressed) and the one or few shards
-# its query needs; Cloudflare caches every file, each named by its hash.
+# off the page is the full list. The script asks the search Worker
+# (/api/search?q=, xo ADR 0832; worker/main.xo answers from the index
+# builder/searchpack.py packs) once a query is typed, never on a plain page
+# load, and shows its rows: [path, module, version, symbol or null, key,
+# summary], ranked as the single index's script ranked them (key 10 and
+# up: a summary match). An answer to an older query than the box holds is
+# dropped. Before the Worker (task #2402) the page fetched sharded static
+# index files (decisions/0003; 46432 of a no-op run's 46435 files).
 SEARCH_BOX = (
     "<div class=\"search\" id=\"search\" hidden><input id=\"q\" type=\"search\" autocomplete=\"off\" spellcheck=\"false\" "
     "placeholder=\"Search packages and symbols\" aria-label=\"Search packages and symbols\">"
@@ -593,214 +591,49 @@ SEARCH_BOX = (
     "<ul id=\"results\" hidden></ul>")
 
 SEARCH_SCRIPT = """<script>
-
 (function(){
-var B="/search/",base=null,loading=null,failed=false,broken=false,box,q,res,all,got={},wait={},memo={},hook={};
-function get(n){
-  if(got[n])return Promise.resolve(got[n]);
-  if(!wait[n])wait[n]=fetch(B+n).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();}).then(function(j){got[n]=j;delete wait[n];return j;},function(err){delete wait[n];throw err;});
-  return wait[n];
-}
-function load(){
-  if(!loading){failed=false;loading=get("@SEARCH@").then(function(j){
-    var s={};j.split.forEach(function(k){s[k]=1;});
-    base={packages:j.packages.map(function(r,i){return {path:r[0],module:r[1],version:r[2],summary:r[3],i:i};}),p:j.p,split:s,q:j.q,x:j.x};show();
-  },function(){loading=null;failed=true;show();});}
-  return loading;
-}
-function href(e){var rel=e.path===e.module?"":e.path.slice(e.module.length+1);return "/"+e.module+"@"+e.version+(rel?"/"+rel:"")+"/index.html";}
+var box,q,res,all,seq=0,shown=0,timer=null;
+function href(r){var rel=r[0]===r[1]?"":r[0].slice(r[1].length+1);return "/"+r[1]+"@"+r[2]+(rel?"/"+rel:"")+"/index.html";}
 function last(p){var i=p.lastIndexOf("/");return i<0?p:p.slice(i+1);}
-function fname(k){return k.split(".").join("~");}
-// walk: the prefix shard holding a dotted part starting with x
-// a file's name: its key and its content's hash, from base
-function P(k){return "p/"+k+"."+base.p[k][1]+".js";}
-function size(k){return base.p[k]?base.p[k][0]:0;}
-function walk(x){var k=x.slice(0,3);while(base.split[k]&&x.length>k.length)k=x.slice(0,k.length+1);return k;}
-// plan: the q/ answer or the prefix shard for t; more: tier 4 may be
-// needed; x: t has a dot, every symbol row comes from x/
-function plan(t){
-  if(!/^[a-z0-9_.]+$/.test(t))return {};
-  if(base.q.hasOwnProperty(t))return {q:"q/"+fname(t)+"."+base.q[t]+".js"};
-  if(t.length<=2)return {};
-  if(t.indexOf(".")>=0)return {x:true};
-  var k=walk(t);return {p:base.p[k]?P(k):null,more:true};
-}
-// mode: 0 every tier, 1 not tier 4, 2 tier 4 only
-function symbols(rows,t,t0,mode,add){
-  rows.forEach(function(r){
-    var e=base.packages[r[0]],j=-1;
-    for(var i=1;i<r.length;i++){
-      if(typeof r[i]==="number"){j+=r[i];continue;}
-      j++;
-      var s=r[i],l=s.toLowerCase(),parts=l.split(".");
-      if(l===t||parts[parts.length-1]===t){if(mode!==2)add(2,s===t0||s.endsWith("."+t0),s.length,e,s,j);}
-      else if(parts.some(function(x){return x.indexOf(t)===0;})){if(mode!==2)add(3,s.indexOf(t0)>=0,s.length,e,s,j);}
-      else if(mode!==1&&l.indexOf(t)>=0)add(4,s.indexOf(t0)>=0,s.length,e,s,j);
-    }
-  });
-}
-// rank: the results for t0, or null while a file it needs loads (then
-// show runs again); partial holds what is known so far
-function rank(t0,partial){
-  if(memo.t!==t0)memo={t:t0};
-  // tiers: a package named t, a package path with t, a symbol named t
-  // (or a method t), a symbol or one of its dotted parts starting with t,
-  // a symbol with t, a summary with t; an exact case match first in each
-  var out=[],t=t0.toLowerCase(),pl=plan(t),pend=[];
-  function add(tier,exact,len,e,s,j){out.push([tier*2+(exact?0:1),len,e,s,j||0]);}
-  function need(n){if(got[n])return got[n];pend.push(n);return null;}
-  var syms=[];
-  base.packages.forEach(function(e){
-    var p=e.path.toLowerCase(),n=last(p);
-    if(n===t)add(0,last(e.path)===t0,n.length,e,null);else if(p.indexOf(t)>=0)add(1,e.path.indexOf(t0)>=0,p.length,e,null);
-    if((e.summary||"").toLowerCase().indexOf(t)>=0)add(5,false,p.length,e,null);
-  });
-  if(pl.q){var a=need(pl.q);if(a){var v=a.hasOwnProperty(t0)?a[t0]:a[""];v.forEach(function(r,j){out.push([r[2],r[1].length,base.packages[r[0]],r[1],j]);});}}
-  else if(pl.p||pl.more){
-    var rows=pl.p?need(pl.p):[];
-    if(rows){symbols(rows,t,t0,1,add);if(count(out)<50)four(t,t0,false,out,need,add);}
-  }
-  else if(pl.x)four(t,t0,true,out,need,add);
-  if(pend.length){
-    // one show per file that arrives, however many runs asked for it
-    if(!broken)pend.forEach(function(n){if(hook[n])return;hook[n]=1;get(n).then(function(){delete hook[n];show();},function(){delete hook[n];broken=true;show();});});
-    if(partial)partial.rows=sort(out.filter(function(r){return r[0]<8;}));
-    return null;
-  }
-  return sort(out);
-}
-// x/H/: symbols get IDs in rank's order (length, path, package, index);
-// d/GG.js has each gram starting GG: [IDs, first ID of page 1, of page 2,
-// ...]; g/GRAM.N.js page N: {variant: ID deltas}; c/N.js the symbols
-// [package, index, text] of IDs N*ch on. four adds the symbols holding t
-// that rank shows: for t with a dot every symbol row (a symbol equal to t,
-// then the rest), else those in tier 4.
-function X(n){return "x/"+base.x.h+"/"+n+".js";}
-function pids(nm,pg,dot,ev){
-  // a page's IDs and its IDs spelled ev, sorted, and as sets; without a
-  // dot t never starts a part, so a "^" variant cannot hold it
-  var k=nm+"|"+(dot?1:0)+"|"+ev;if(memo[k])return memo[k];
-  var A={},E={},v,i,d,x,st,ex;
-  for(v in pg){if(!pg.hasOwnProperty(v))continue;st=v.charAt(0)==="^";if(st&&!dot)continue;
-    ex=v==="?"||(st?v.slice(1):v)===ev;d=pg[v];x=0;
-    for(i=0;i<d.length;i++){x=i?x+d[i]:d[i];A[x]=1;if(ex)E[x]=1;}}
-  function arr(o){return Object.keys(o).map(Number).sort(function(a,b){return a-b;});}
-  return memo[k]=[arr(A),arr(E),A,E];
-}
-function four(t,t0,dot,out,need,add){
-  var x=base.x,n=t.length,ds=[],a,i,c;
-  // base.x.d: the directories' keys, 2 characters each, in order
-  for(a=0;a+3<=n;a++){var k2=t.substr(a,2),lo=0,hi=x.d.length/2;
-    while(lo<hi){var m=(lo+hi)>>1;if(x.d.substr(m*2,2)<k2)lo=m+1;else hi=m;}
-    if(x.d.substr(lo*2,2)!==k2)return;
-    ds.push(need(X("d/"+fname(k2))));}
-  if(ds.indexOf(null)>=0)return;
-  // each offset's gram: 3 characters, longer while it is in over ext symbols
-  var ls=[],seen={};
-  for(a=0;a+3<=n;a++){
-    var d=ds[a],g=t.substr(a,3),e=d.hasOwnProperty(g)?d[g]:null;
-    if(!e)return;
-    while(e[0]>x.ext&&g.length<x.max&&a+g.length<n){g=t.substr(a,g.length+1);e=d.hasOwnProperty(g)?d[g]:null;if(!e)return;}
-    if(!seen[g]){seen[g]=1;ls.push({g:g,a:a,e:e});}
-  }
-  // the rarest grams that cover more of t, at most 3
-  ls.sort(function(p,q){return p.e[0]-q.e[0]||p.a-q.a;});
-  var use=[],cov={};
-  for(i=0;i<ls.length&&use.length<3;i++){
-    var l=ls[i],more=false;
-    for(c=l.a;c<l.a+l.g.length;c++)if(!cov[c])more=true;
-    if(!more)continue;
-    for(c=l.a;c<l.a+l.g.length;c++)cov[c]=1;
-    use.push(l);
-  }
-  // win: the IDs in every used gram's list from lo to the end of the
-  // first page to end, and those spelled as in t0
-  function win(lo){
-    var hi=Infinity,sets=[],ok=true;
-    use.forEach(function(l){
-      var e=l.e,k=1;while(k<e.length&&e[k]<=lo)k++;
-      if(k<e.length)hi=Math.min(hi,e[k]);
-      var nm=X("g/"+fname(l.g)+"."+(k-1)),p=need(nm);
-      if(!p){ok=false;return;}
-      sets.push(pids(nm,p,dot,t0.substr(l.a,l.g.length)));
-    });
-    if(!ok)return null;
-    function inter(w){
-      var best=sets[0];sets.forEach(function(s){if(s[w].length<best[w].length)best=s;});
-      return best[w].filter(function(id){return id>=lo&&id<hi&&sets.every(function(s){return s[w+2][id];});});
-    }
-    return {hi:hi,all:inter(0),ex:inter(1)};
-  }
-  // scan the IDs from..to (ex: only those spelled as in t0) in order; fn
-  // returns true to stop. 0 while files load: the chunks of the next 8
-  // IDs not loaded are asked for together.
-  function scan(from,to,ex,fn){
-    var lo=from,miss=0,asked={};
-    while(lo<to){
-      var w=win(lo);if(!w)return 0;
-      var L=ex?w.ex:w.all;
-      for(var i=0;i<L.length;i++){
-        var id=L[i];if(id>=to)break;
-        var cn=Math.floor(id/x.ch),nm=X("c/"+cn),ch=got[nm];
-        if(!ch){if(!asked[cn]){asked[cn]=1;miss++;need(nm);if(miss>=8)return 0;}continue;}
-        if(!miss&&fn(ch[id%x.ch]))return 1;
-      }
-      lo=w.hi;
-    }
-    return miss?0:1;
-  }
-  function at(m){return m<x.len.length?x.len[m]:x.n;}
-  function tier(r){
-    var s=r[2],l=s.toLowerCase(),parts=l.split(".");
-    if(l===t||parts[parts.length-1]===t)return 2;
-    if(parts.some(function(p){return p.indexOf(t)===0;}))return 3;
-    return l.indexOf(t)>=0?4:0;
-  }
-  function row(r,tr,exact){add(tr,exact,r[2].length,base.packages[r[0]],r[2],r[1]);}
-  // a symbol equal to t has t's length
-  if(dot&&!scan(at(n),at(n+1),false,function(r){if(tier(r)===2)row(r,2,r[2]===t0||r[2].endsWith("."+t0));return false;}))return;
-  var want=50-count(out),got4=0;
-  if(want<=0)return;
-  // tier 4: those with t0 first, then the rest, each in ID order
-  if(!scan(at(n+1),x.n,true,function(r){if(tier(r)===4&&r[2].indexOf(t0)>=0){row(r,4,true);got4++;}return got4>=want;}))return;
-  if(got4<want)scan(at(n+1),x.n,false,function(r){if(tier(r)===4&&r[2].indexOf(t0)<0){row(r,4,false);got4++;}return got4>=want;});
-}
-function count(out){var seen={},n=0;out.forEach(function(r){if(r[0]<8){var k=r[2].path+"#"+(r[3]||"");if(!seen[k]){seen[k]=1;n++;}}});return n;}
-function sort(out){
-  // ties keep the single index's order: package, then symbol index
-  out.sort(function(a,b){return a[0]-b[0]||a[1]-b[1]||(a[2].path<b[2].path?-1:a[2].path>b[2].path?1:0)||a[2].i-b[2].i||a[4]-b[4];});
-  var seen={},keep=[];
-  out.forEach(function(r){var k=r[2].path+"#"+(r[3]||"");if(!seen[k]&&keep.length<50){seen[k]=1;keep.push(r);}});
-  return keep;
-}
 function meta(text){var li=document.createElement("li");li.className="meta";li.textContent=text;res.appendChild(li);}
-function show(){
-  var t=q.value.trim();
+function draw(rows){
   res.textContent="";
-  if(!t){res.hidden=true;all.hidden=false;return;}
-  all.hidden=true;res.hidden=false;
-  if(!base){meta(failed?"The search index did not load; type again to retry.":"Loading the search index...");return;}
-  var part={rows:[]},rs=rank(t,part);
-  if(!rs){rs=part.rows;if(!rs.length){meta(broken?"The search index did not load; type again to retry.":"Searching...");return;}}
-  if(!rs.length){meta("No package or symbol matches.");return;}
-  rs.forEach(function(r){
-    var e=r[2],li=document.createElement("li"),a=document.createElement("a"),k=document.createElement("span");
-    a.href=href(e)+(r[3]?"#"+encodeURIComponent(r[3]):"");
-    a.textContent=r[3]?last(e.path)+"."+r[3]:e.path;
-    k.className="kind";k.textContent=r[3]?e.path:(r[0]>=10?"summary":"package");
+  if(!rows.length){meta("No package or symbol matches.");return;}
+  rows.forEach(function(r){
+    var li=document.createElement("li"),a=document.createElement("a"),k=document.createElement("span");
+    a.href=href(r)+(r[3]?"#"+encodeURIComponent(r[3]):"");
+    a.textContent=r[3]?last(r[0])+"."+r[3]:r[0];
+    k.className="kind";k.textContent=r[3]?r[0]:(r[4]>=10?"summary":"package");
     li.appendChild(a);li.appendChild(k);
-    if(!r[3]&&e.summary){var m=document.createElement("span");m.className="meta";m.style.display="block";e.summary.split("`").forEach(function(x,i,all){if(i%2&&i<all.length-1){var c=document.createElement("code");c.textContent=x;m.appendChild(c);}else m.appendChild(document.createTextNode(i%2?"`"+x:x));});li.appendChild(m);}
+    if(!r[3]&&r[5]){var m=document.createElement("span");m.className="meta";m.style.display="block";r[5].split("`").forEach(function(x,i,all){if(i%2&&i<all.length-1){var c=document.createElement("code");c.textContent=x;m.appendChild(c);}else m.appendChild(document.createTextNode(i%2?"`"+x:x));});li.appendChild(m);}
     res.appendChild(li);
   });
+}
+function ask(t){
+  var n=++seq;
+  fetch("/api/search?q="+encodeURIComponent(t)).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();}).then(function(j){
+    if(n<shown||n!==seq)return;
+    shown=n;draw(j.rows||[]);
+  },function(){
+    if(n!==seq)return;
+    res.textContent="";meta("Search did not answer; type again to retry.");
+  });
+}
+function show(now){
+  var t=q.value.trim();
+  if(timer){clearTimeout(timer);timer=null;}
+  if(!t){seq++;res.textContent="";res.hidden=true;all.hidden=false;return;}
+  all.hidden=true;res.hidden=false;
+  if(!res.firstChild){meta("Searching...");}
+  if(now)ask(t);else timer=setTimeout(function(){timer=null;ask(t);},80);
 }
 document.addEventListener("DOMContentLoaded",function(){
   box=document.getElementById("search");q=document.getElementById("q");res=document.getElementById("results");all=document.getElementById("all");
   if(!box||!window.fetch)return;
   box.hidden=false;
-  var u=new URLSearchParams(location.search).get("q");if(u){q.value=u;load();show();}
-  q.addEventListener("focus",load);
-  q.addEventListener("input",function(){broken=false;load();show();});
-  q.addEventListener("keydown",function(ev){if(ev.key==="Enter"){var a=res.querySelector("a");if(a){ev.preventDefault();location.href=a.href;}}else if(ev.key==="Escape"){q.value="";show();}});
+  var u=new URLSearchParams(location.search).get("q");if(u){q.value=u;show(true);}
+  q.addEventListener("input",function(){show(false);});
+  q.addEventListener("keydown",function(ev){if(ev.key==="Enter"){var a=res.querySelector("a");if(a){ev.preventDefault();location.href=a.href;}}else if(ev.key==="Escape"){q.value="";show(true);}});
   document.addEventListener("keydown",function(ev){if(ev.key==="/"&&document.activeElement!==q&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){var t=ev.target.tagName;if(t!=="INPUT"&&t!=="TEXTAREA"){ev.preventDefault();q.focus();}}});
 });
 })();
@@ -830,9 +663,10 @@ def shrunk(before, catalog):
     return lost
 
 
-def finish(site, catalog, touched, before=None, allow_shrink=False):
+def finish(site, catalog, touched, before=None, allow_shrink=False, search_pack=None):
     """Writes the touched modules' pages and the catalog wide pages: the
-    home page, the search index, catalog.json. With before (catalog_shape
+    home page and catalog.json, and with search_pack the search Worker's
+    packed index to that path (outside the site). With before (catalog_shape
     of the catalog as loaded), a catalog that lost a module, a version or
     std raises CatalogError before anything is written, unless
     allow_shrink (lead #2391, task #2382: run 49814391113 published a
@@ -876,11 +710,13 @@ def finish(site, catalog, touched, before=None, allow_shrink=False):
             "<a href=\"https://xolang.dev/docs/std-coverage/\">xolang.dev's coverage table</a>.</p>%s" % (title, std_table),
             "Xo's standard library: every module, its synopsis and its coverage status."))
     body += "<h2 id=\"modules\">Modules</h2><ul class=\"mods\">%s</ul></div>" % ("".join(items) or "<li>none yet</li>")
-    base, files = search_index.build(search)
-    for name, text in sorted(files.items()):
-        write(site, "search/" + name, text)
+    if search_pack:
+        # the search Worker's index (worker/main.xo embeds it; build.yml's
+        # search-worker job deploys it); never a page of the site
+        with open(search_pack, "wb") as f:
+            f.write(searchpack.pack(search))
     write(site, "index.html", render.page("pkg.xolang.org", body, "Documentation for Xo's standard library and published modules.",
-                                          head=SEARCH_SCRIPT.replace("@SEARCH@", base), dated=True))
+                                          head=SEARCH_SCRIPT, dated=True))
     write(site, "catalog.json", json.dumps(catalog, sort_keys=True, separators=(",", ":")))
 
 
@@ -904,7 +740,7 @@ def main_rebuild(ap, a):
     os.makedirs(a.site, exist_ok=True)
     if a.finish_parts:
         try:
-            touched = finish_parts(a.site, catalog, catalog_shape(catalog), a.allow_shrink)
+            touched = finish_parts(a.site, catalog, catalog_shape(catalog), a.allow_shrink, a.search_pack)
         except CatalogError as e:
             print("::error::%s; nothing published" % e)
             return 1
@@ -947,6 +783,7 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--search-pack", default=None, help="write the search Worker's packed index (builder/searchpack.py) to this path, outside the site")
     ap.add_argument("--std-synopses", default="", help="with --std: main's summary line per module as a JSON object, shown where the release's first sentence is over %d characters (pkgsite-std.sh)" % SYNOPSIS_MAX)
     ap.add_argument("--std-status", default="", help="with --std: each module's coverage status, `xml=Proven term/vt=Solid` (release-all.sh)")
     ap.add_argument("--allow-shrink", action="store_true", help="publish a catalog with fewer modules, versions or no std than it loaded")
@@ -1024,7 +861,7 @@ def main(argv=None):
             ap.error(str(e))
         build_std(tool, a.site, catalog, status, synopses)
     try:
-        finish(a.site, catalog, touched, before, a.allow_shrink)
+        finish(a.site, catalog, touched, before, a.allow_shrink, a.search_pack)
     except CatalogError as e:
         print("::error::%s; nothing published" % e)
         return 1

@@ -120,7 +120,8 @@ jobs:
             exit 0
           fi
           set -- --xo "$RUNNER_TEMP/xo/bin/xo" --work "$RUNNER_TEMP/work" --site site --state state \
-            --catalog https://pkg.xolang.org/catalog.json --sandbox unshare --advance --max "$PKGSITE_MAX"
+            --catalog https://pkg.xolang.org/catalog.json --sandbox unshare --advance --max "$PKGSITE_MAX" \
+            --search-pack searchpack/search.bin
           # --sandbox unshare runs xo doc with no network: an unprivileged
           # network namespace, else sudo's (xo dropped back to this user);
           # the build fails when neither works
@@ -128,6 +129,7 @@ jobs:
           if [ "$STD" = "true" ]; then set -- "$@" --std --std-status "$STD_STATUS" --std-synopses "$STD_SYNOPSES"; fi
           if [ -n "$MERGE_RUN" ]; then set -- "$@" --merge-catalog "$RUNNER_TEMP/restore/catalog.json"; fi
           if [ "$ALLOW_SHRINK" = "true" ]; then set -- "$@" --allow-shrink; fi
+          mkdir -p searchpack
           python3 -E -s -m builder.build "$@"
           # --advance writes state/position.json (feed runs only); the
           # position is committed only after the publish job uploaded the site
@@ -136,6 +138,12 @@ jobs:
         with:
           name: site
           path: site
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: search-pack
+          path: searchpack/search.bin
           if-no-files-found: ignore
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,14 +249,21 @@ jobs:
         env:
           ALLOW_SHRINK: ${{ inputs.allow_catalog_shrink }}
         run: |
-          set -- --site site --catalog https://pkg.xolang.org/catalog.json --finish-parts
+          set -- --site site --catalog https://pkg.xolang.org/catalog.json --finish-parts --search-pack searchpack/search.bin
           if [ "$ALLOW_SHRINK" = "true" ]; then set -- "$@" --allow-shrink; fi
+          mkdir -p searchpack
           python3 -E -s -m builder.build "$@"
           if [ -f site/catalog.json ]; then echo "built=1" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: site
           path: site
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: search-pack
+          path: searchpack/search.bin
           if-no-files-found: ignore
           retention-days: 7
 
@@ -295,6 +310,59 @@ jobs:
           fi
           scripts/publish-r2.sh "$RUNNER_TEMP/site"
           echo "published=1" >> "$GITHUB_OUTPUT"
+
+  search-worker:
+    # the search Worker (worker/main.xo, decisions/0004) with this build's
+    # index packed into it, on pkg.xolang.org/api/search*: after the publish, so
+    # every row it answers links to a page already on R2
+    needs: [build, rebuild-finish, publish]
+    if: ${{ !cancelled() && needs.publish.outputs.published == '1' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      XO_VERSION: ${{ vars.XO_VERSION || 'v0.49.1' }}
+      # Workers Scripts edit (the account) and Workers Routes edit (the
+      # xolang.org zone); the account by ID, so the token needs no account read
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: search-pack
+          path: worker
+      - name: Install xo
+        run: scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
+      - name: Build
+        run: |
+          cd worker
+          "$RUNNER_TEMP/xo/bin/xo" build --targets=wasip2/wasm -o "$RUNNER_TEMP/search.wasm" .
+          cd ..
+          python3 -E -s -m builder.searchpack --core "$RUNNER_TEMP/search.wasm" worker/core.wasm
+          # Workers take at most 64 MiB uncompressed (the 2026-12-18 deploy
+          # was 59,543 KiB, 93%): stop before a deploy that cannot fit, warn
+          # from 90%
+          size=$(cat worker/core.wasm worker/worker.mjs worker/live.mjs | wc -c)
+          echo "search Worker upload: $size bytes"
+          if [ "$size" -ge $(( 64 << 20 )) ]; then
+            echo "::error::the search Worker is $size bytes, over Cloudflare's 64 MiB; not deployed"
+            exit 1
+          fi
+          if [ "$size" -ge $(( (64 << 20) * 9 / 10 )) ]; then
+            echo "::warning::the search Worker is $size bytes, over 90% of Cloudflare's 64 MiB"
+          fi
+      - name: Deploy
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::the secret CLOUDFLARE_API_TOKEN or the variable CLOUDFLARE_ACCOUNT_ID is not set; the search Worker was not deployed"
+            exit 0
+          fi
+          cd worker
+          npx --yes wrangler@4.176.0 deploy -c wrangler.prod.toml
 
   heartbeat:
     # GitHub turns off scheduled workflows after 60 days with no commit:
