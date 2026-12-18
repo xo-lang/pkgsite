@@ -50,8 +50,12 @@ answers `/search?q=` from, with exactly the single-index script's rows
   arrays, no case-sensitive trigram index, part offsets in blocks of 16)
   made it 46665501 (69.5%) with the same rows for every query and the
   same query time.
-- Each publish redeploys the Worker (about 2 minutes), also when the
-  index did not change.
+- A publish redeploys the Worker only when it would change (task #2458):
+  the search-worker job hashes the xo release, search.bin and the Worker's
+  files (builder/searchpack.py deploy_id), live.mjs answers the deployed
+  hash in x-search-pack, and an equal hash skips the build and the deploy.
+  A Worker deployed by hand from a checkout answers an empty hash, so the
+  next build replaces it.
 - The Worker's query speed follows the xo it is built with
   (`vars.XO_VERSION`): xo b5b67cb946 halved it under node (1.31 to
   0.61 ms median).

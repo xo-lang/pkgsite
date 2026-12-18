@@ -348,9 +348,21 @@ jobs:
         with:
           name: search-pack
           path: worker
+      - name: Plan
+        # the deploy ID of this run's xo, search.bin and Worker files
+        # against the one the live Worker answers (x-search-pack): the same
+        # means nothing changed, so no build and no deploy (task #2458)
+        id: plan
+        run: |
+          python3 -E -s -m builder.searchpack --deploy-plan "$XO_VERSION" worker >> "$GITHUB_OUTPUT"
+          if grep -q '^deploy=0' "$GITHUB_OUTPUT"; then
+            echo "::notice::the search Worker is live with this run's index and files; not built or deployed"
+          fi
       - name: Install xo
+        if: steps.plan.outputs.deploy == '1'
         run: scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
       - name: Build
+        if: steps.plan.outputs.deploy == '1'
         run: |
           cd worker
           "$RUNNER_TEMP/xo/bin/xo" build --targets=wasip2/wasm -o "$RUNNER_TEMP/search.wasm" .
@@ -359,7 +371,7 @@ jobs:
           # Workers take at most 64 MiB uncompressed (the 2026-12-18 deploy
           # was 59,543 KiB, 93%): stop before a deploy that cannot fit, warn
           # from 90%
-          size=$(cat worker/core.wasm worker/worker.mjs worker/live.mjs | wc -c)
+          size=$(cat worker/core.wasm worker/worker.mjs worker/live.mjs worker/pack-id.mjs | wc -c)
           echo "search Worker upload: $size bytes"
           if [ "$size" -ge $(( 64 << 20 )) ]; then
             echo "::error::the search Worker is $size bytes, over Cloudflare's 64 MiB; not deployed"
@@ -369,6 +381,7 @@ jobs:
             echo "::warning::the search Worker is $size bytes, over 90% of Cloudflare's 64 MiB"
           fi
       - name: Deploy
+        if: steps.plan.outputs.deploy == '1'
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::notice::the secret CLOUDFLARE_API_TOKEN or the variable CLOUDFLARE_ACCOUNT_ID is not set; the search Worker was not deployed"
