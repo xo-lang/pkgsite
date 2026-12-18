@@ -1,9 +1,9 @@
 // The pkg.xolang.org search Worker (xo ADR 0832, step 1b): serves the
 // core module of worker/main.xo's wasi:http component (core.wasm: the
 // component's first section) with one instance for every request, so the
-// packed index in its data segment is set up once per isolate. The
-// wasi:http 0.2.0 imports are those of the step 0 Worker, fed from the
-// request in `cur`.
+// packed index in its data segment is set up once per isolate, at its
+// start. The wasi:http 0.2.0 imports are those of the step 0 Worker, fed
+// from the request in `cur`.
 import mod from "./core.wasm";
 
 const H = { req: 1, out: 2, fields: 10, resp: 20, body: 30, stream: 40, reqFields: 50, trailers: 91 };
@@ -87,9 +87,28 @@ function start() {
   mem = inst.exports.memory;
 }
 
+// Instantiate while the isolate starts (Workers' startup limit, 1 s),
+// not in its first request: setting up the index's data segment costs
+// tens of ms of CPU, which a request would otherwise be charged.
+// Warm-up searches at startup as well: V8 compiles a wasm function on its
+// first call, so they take the search paths' compilation (one character,
+// a dotted name, a prefix, an exact case trigram) out of the first request.
+let startMs = -1, firstReq = true;
+{
+  const t = performance.now();
+  start();
+  for (const q of ["D", "a.b", "des", "Nex", "googlecl"]) {
+    cur = { path: "/search?q=" + encodeURIComponent(q), method: "GET", headers: [], body: new Uint8Array(), res: { made: [], chunks: [], status: 500 } };
+    inst.exports["wasi:http/incoming-handler@0.2.0#handle"](H.req, H.out);
+  }
+  cur = null;
+  startMs = performance.now() - t;
+}
+
 async function serve(path, method, headers, body) {
-  let startMs = -1;
-  if (!inst) { const t = performance.now(); start(); startMs = performance.now() - t; }
+  if (!inst) start();
+  const reqStart = firstReq ? startMs : -1; // reported on an isolate's first request
+  firstReq = false;
   cur = { path, method, headers, body, res: { made: [], chunks: [], status: 500 } };
   const t0 = performance.now();
   inst.exports["wasi:http/incoming-handler@0.2.0#handle"](H.req, H.out);
@@ -97,7 +116,7 @@ async function serve(path, method, headers, body) {
   cur = null;
   const h = new Headers(res.made[res.respFields - H.fields] || []);
   const ms = performance.now() - t0;
-  const extra = { worker_ms: +ms.toFixed(1), start_ms: +startMs.toFixed(1), wasm_bytes: mem.buffer.byteLength };
+  const extra = { worker_ms: +ms.toFixed(1), start_ms: +reqStart.toFixed(1), wasm_bytes: mem.buffer.byteLength };
   for (const [k, v] of Object.entries(extra)) h.set("x-" + k.replace("_", "-"), String(v));
   // the timings also go in a JSON object answer's body, which every proxy
   // keeps (production's x- headers did not reach the client). Workers

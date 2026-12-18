@@ -109,7 +109,12 @@ def compare(pkgs, qs, d):
 
 
 EDGE = ["Client", "client", "CLIENT", "get", "GET", "Get", "x", "X", "a.b", "Bucket.Get", ".", "..", "a..", '"', "'", "%", "_", "%_",
-        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "\u0391\u03a3", "\u0391\u03a3 x", "x\u0130", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand"]
+        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "\u0391\u03a3", "\u0391\u03a3 x", "x\u0130", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand",
+        # spanning a dot: a part's end, whole middle parts, the next part's start
+        "x.get", "nt.cre", "t.get_", "e.g", "s.Get", "Pages.next", ".next_page", "get.", "Client.Get", "List.Len", "y.z",
+        "ient.list_e", "a.b.c.d", "Client.list_experiment_templates.x",
+        # sparse exact keys and case: rows written as typed are few or none
+        "DES", "Nex", "NexT", "googlecl", "GoogleCl", "acco", "eOPT", "De", "NE", "D", "dES"]
 
 
 def reference(pkgs, qs, d):

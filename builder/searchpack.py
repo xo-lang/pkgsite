@@ -11,8 +11,8 @@ rank order. A query reads, for each of rank's symbol keys, only the
 postings that can hold that key's rows, merged in rank order until the key
 has its 50 (worker/main.xo).
 
-Layout: magic "XOSRCH02", then 8 counts (npkg nsym nent ntri nhot 0 0 0),
-then the offsets of 26 sections, every integer a little endian u32:
+Layout: magic "XOSRCH02", then 8 counts (npkg nsym nent ntri nhot nctri 0 0),
+then the offsets of 33 sections, every integer a little endian u32:
 
      0 pkgs     npkg records of 14: path, module, version, summary, lpath,
                 lsummary (offset into strs, length), llen, plen (UTF-16
@@ -35,13 +35,21 @@ then the offsets of 26 sections, every integer a little endian u32:
     17 trio     ntri + 1 offsets into tri; 19 tric: each list's length
     18 tri      for each trigram, the entries whose lowercase holds it, as
                 varint gaps (bytes)
-    20 hotk     nhot keys of prefixes of 1 to 3 bytes (len << 24 | bytes),
-                sorted; 21 hoto: nhot + 1 offsets into 22 hot
-    22 hot      for a prefix that starts more than HOTN entries, the first
-                HOTK symbols in rank order that have a part starting with it
+    20 hotk     nhot keys (first entry, end entry), sorted: the ranges of
+                entries a prefix selects that hold more than HOTN;
+                21 hoto: nhot + 1 offsets into 22 hot
+    22 hot      for each, its first symbols in rank order holding one of
+                its entries: min(HOTMAX, max(HOTK, entries / 4)) of them
     23 hott     1 where a hot list stops at HOTK
     24 bytes    256 bits: the bytes of lowercase names
     25 pairs    65536 bits: the byte pairs of lowercase names
+    26 thoto    ntri + 1 offsets into 27 thot
+    27 thot     for a trigram more than TRIN entries hold, the first TRIK
+                symbols in rank order whose parts hold it (else none)
+    28 thott    1 where a trigram's list stops at TRIK
+    29 ctrik, 30 ctrio, 31 ctri, 32 ctric
+                as trik..tric, for the trigrams as written that hold an
+                upper case byte
 """
 
 import heapq
@@ -50,6 +58,9 @@ import struct
 MAGIC = b"XOSRCH02"
 HOTN = 256
 HOTK = 512
+HOTMAX = 8192  # a range of n entries keeps min(HOTMAX, max(HOTK, n / 4))
+TRIN = 4096   # a trigram held by more entries than this gets a hot list
+TRIK = 1024  # of its first TRIK symbols
 
 
 def _u16(s):
@@ -152,27 +163,80 @@ def pack(packages):
                 d >>= 7
             tdata.append(d)
     toff.append(len(tdata))
-    pref = {}
-    for k, p in enumerate(dl):
-        b = p.encode()
-        for m in (1, 2, 3):
-            if len(b) >= m:
-                pref.setdefault(b[:m], []).append(k)
+    # hot lists: for each range of entries that a prefix (any length)
+    # selects, when it holds more than HOTN, its first HOTK symbols
+    ranges = set()
+    for k in range(len(dl)):
+        b = dl[k]
+        for m in range(1, len(b) + 1):
+            if k > 0 and dl[k - 1][:m] == b[:m]:
+                continue  # counted from the range's first entry
+            p = b[:m]
+            e = k
+            lo, hi = k, len(dl)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if dl[mid][:m] <= p:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            e = lo
+            if e - k <= HOTN:
+                break  # longer prefixes select fewer
+            ranges.add((k, e))
     hotk, hots, hott = [], [], []
-    for p in sorted(pref, key=lambda b: (len(b) << 24) | int.from_bytes(b.ljust(3, b"\0"), "big")):
-        ks = pref[p]
-        if len(ks) <= HOTN:
+    for a, b in sorted(ranges):
+        lim = min(HOTMAX, max(HOTK, (b - a) // 4))
+        out, lastid = [], -1
+        for i in heapq.merge(*[post[k] for k in range(a, b)]):
+            if i != lastid:
+                out.append(i)
+                lastid = i
+                if len(out) >= lim:
+                    break
+        hotk += [a, b]
+        hots.append(out)
+        hott.append(1 if len(out) >= lim else 0)
+    # trigram hot lists: for a trigram more than TRIN entries hold, the
+    # first TRIK symbols in rank order whose parts hold it
+    thot, thott = [], []
+    for g in trik:
+        ks = tri[g]
+        if len(ks) <= TRIN:
+            thot.append([])
+            thott.append(0)
             continue
         out, lastid = [], -1
         for i in heapq.merge(*[post[k] for k in ks]):
             if i != lastid:
                 out.append(i)
                 lastid = i
-                if len(out) >= HOTK:
+                if len(out) >= TRIK:
                     break
-        hotk.append((len(p) << 24) | int.from_bytes(p.ljust(3, b"\0"), "big"))
-        hots.append(out)
-        hott.append(1 if len(out) >= HOTK else 0)
+        thot.append(out)
+        thott.append(1 if len(out) >= TRIK else 0)
+    # case-sensitive trigrams with an upper case byte, as written
+    ctri = {}
+    for k, p in enumerate(ents):
+        b = p.encode()
+        for g in set(b[j:j + 3] for j in range(len(b) - 2)):
+            if any(65 <= c <= 90 for c in g):
+                ctri.setdefault(g, []).append(k)
+    ctrik = sorted(ctri)
+    cdata = bytearray()
+    coff, ccnt = [], []
+    for g in ctrik:
+        coff.append(len(cdata))
+        ccnt.append(len(ctri[g]))
+        prev = -1
+        for x in ctri[g]:
+            d = x - prev
+            prev = x
+            while d >= 128:
+                cdata.append(d & 127 | 128)
+                d >>= 7
+            cdata.append(d)
+    coff.append(len(cdata))
     bits = bytearray(32)
     pairs = bytearray(8192)
     for s in names:
@@ -187,6 +251,7 @@ def pack(packages):
     lo, lf = _lists(last)
     no, nf = _lists(notl)
     ho, hf = _lists(hots)
+    to, tf = _lists(thot)
     secs = [
         b"".join(_u32s(r) for r in pk), bytes(strs),
         _u32s(eoff), bytes(dlow), bytes(dup), _u32s(rev),
@@ -196,6 +261,8 @@ def pack(packages):
         _u32s([int.from_bytes(g, "big") for g in trik]), _u32s(toff), bytes(tdata), _u32s(tcnt),
         _u32s(hotk), ho, hf, _u32s(hott),
         bytes(bits), bytes(pairs),
+        to, tf, _u32s(thott),
+        _u32s([int.from_bytes(g, "big") for g in ctrik]), _u32s(coff), bytes(cdata), _u32s(ccnt),
     ]
     head = len(MAGIC) + 8 * 4 + 4 * len(secs)
     at, starts = head, []
@@ -203,7 +270,7 @@ def pack(packages):
         at = (at + 3) & ~3
         starts.append(at)
         at += len(s)
-    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk), 0, 0, 0]) + _u32s(starts))
+    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk) // 2, len(ctrik), 0, 0]) + _u32s(starts))
     for st, s in zip(starts, secs):
         out.extend(b"\0" * (st - len(out)))
         out.extend(s)
