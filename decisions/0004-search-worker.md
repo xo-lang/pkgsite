@@ -44,6 +44,12 @@ answers `/search?q=` from, with exactly the single-index script's rows
 - Search needs the Worker: with it down, the home page says "Search did
   not answer" and the full package list stays on the page. The shard files
   already on R2 stay (publish never deletes) and are no longer read.
+- Cloudflare takes a Worker of at most 64 MiB; the guard in build.yml
+  stops a deploy over it and warns from 90%. The first live Worker was
+  60970697 bytes (91%); pack format XOSRCH03 (task #2450: u24 and u16
+  arrays, no case-sensitive trigram index, part offsets in blocks of 16)
+  made it 46665501 (69.5%) with the same rows for every query and the
+  same query time.
 - Each publish redeploys the Worker (about 2 minutes), also when the
   index did not change.
 - The Worker's query speed follows the xo it is built with
