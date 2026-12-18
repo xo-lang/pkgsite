@@ -25,6 +25,13 @@ their content hash, which go with the pages and only when new.)
 `PUBLISH_ALL=1` sends every page (a bucket whose ETags are not to be
 trusted). A listing that is not JSON stops the publish before any put.
 
+Amended (task #2402, 2026-12-18): up to `PUBLISH_HEAD_MAX` pages (5000)
+are compared by a `head-object` each, `PUBLISH_JOBS` at a time, instead
+of listing the bucket, whose keys are mostly not the build's (46432
+retired search files besides the pages). A 404 is a page the bucket
+lacks; any other failure stops the publish before any put. Past
+`PUBLISH_HEAD_MAX`, a full rebuild, the listing is used as before.
+
 ## Consequences
 
 - A retried publish, and a rebuild whose `_doc` JSON is unchanged, sends
@@ -37,7 +44,8 @@ trusted). A listing that is not JSON stops the publish before any put.
   files each and differed in index.html only; publishing the second
   against a bucket holding the first sends 3 files (search/index.json,
   index.html, catalog.json) and skips 5730 pages.
-- One listing call per publish (about 8 pages of 1000 keys).
+- One head-object per page of the build, or past `PUBLISH_HEAD_MAX` one
+  listing of the whole bucket.
 
 ## Alternatives
 
