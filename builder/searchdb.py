@@ -13,8 +13,17 @@ as JavaScript's < for every path without a character above U+FFFF.
 The statement takes ?1 the lowercased query, ?2 the query as typed, ?3
 the end of ?1's prefix range (?1 followed by U+10FFFF) and, for a query
 of 3 characters or more, ?4 an FTS5 phrase of ?1 for the trigram index.
-Shorter queries scan the symbols for tier 4, as the trigram index cannot
-answer them."""
+Shorter queries walk the symbols for tiers 3 and 4, as the trigram index
+cannot answer them.
+
+Every symbol tier reads its exact case matches and the others apart, each
+in rank order and only its first 50: the symbols are numbered in rank order
+(length, then path, then index order, then list order), and a symbol that
+repeats a path's earlier symbol of the same name is not loaded, as rank
+would show only the first. So a query reads its 50 rows' neighbourhood, not
+every symbol it matches: a 1 character query walks the symbols until each
+tier has 50, a longer one reads tier 3's prefix range and tier 4's trigram
+postings in rowid order."""
 
 SCHEMA = """
 CREATE TABLE pkg (
@@ -26,12 +35,17 @@ CREATE TABLE pkg (
   module TEXT NOT NULL,
   version TEXT NOT NULL,
   summary TEXT NOT NULL,
-  lsummary TEXT NOT NULL
+  lsummary TEXT NOT NULL,
+  llen INTEGER NOT NULL,    -- llast's length in UTF-16 units, as JavaScript counts
+  plen INTEGER NOT NULL,    -- lpath's length, the same way
+  pord INTEGER NOT NULL     -- the package's place in path order (then index order)
 );
 CREATE INDEX pkg_llast ON pkg (llast);
 CREATE TABLE sym (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY,   -- the symbol's place in rank order: len, pord, ord
   pkg INTEGER NOT NULL,
+  len INTEGER NOT NULL,     -- name's length in UTF-16 units
+  pord INTEGER NOT NULL,    -- its package's pord
   ord INTEGER NOT NULL,     -- the symbol's place in its package's list
   name TEXT NOT NULL,
   lname TEXT NOT NULL,      -- name, lowercased
@@ -49,66 +63,91 @@ CREATE VIRTUAL TABLE symtri USING fts5 (lname, content='sym', content_rowid='id'
 """
 
 # tier*2 + (0 for an exact case match, else 1) is the row's key, as in
-# search_v1.js's rank; len is the length it sorts by within a key
-_TIER4_LONG = "s.id IN (SELECT rowid FROM symtri WHERE symtri MATCH ?4) AND instr(s.lname, ?1) > 0"
-_TIER4_SHORT = "instr(s.lname, ?1) > 0"
-_QUERY = """
-WITH c (pkg, sym, ord, key, len) AS (
-  SELECT id, NULL, -1, CASE WHEN last = ?2 THEN 0 ELSE 1 END, length(llast)
-    FROM pkg WHERE llast = ?1
+# search_v1.js's rank; each symbol arm keeps its first 50 in rank order
+_PKG = """
+  SELECT id, NULL, -1, CASE WHEN last = ?2 THEN 0 ELSE 1 END, llen, pord FROM pkg WHERE llast = ?1
   UNION ALL
-  SELECT id, NULL, -1, CASE WHEN instr(path, ?2) > 0 THEN 2 ELSE 3 END, length(lpath)
+  SELECT id, NULL, -1, CASE WHEN instr(path, ?2) > 0 THEN 2 ELSE 3 END, plen, pord
     FROM pkg WHERE llast <> ?1 AND instr(lpath, ?1) > 0
   UNION ALL
-  SELECT s.pkg, s.id, s.ord,
-         CASE WHEN s.name = ?2 OR (length(s.name) > length(?2)
-              AND substr(s.name, length(s.name) - length(?2)) = '.' || ?2) THEN 4 ELSE 5 END,
-         length(s.name)
-    FROM sym s WHERE s.id IN (SELECT id FROM sym WHERE lname = ?1 UNION SELECT id FROM sym WHERE llast = ?1)
-  UNION ALL
-  SELECT s.pkg, s.id, s.ord, CASE WHEN instr(s.name, ?2) > 0 THEN 6 ELSE 7 END, length(s.name)
-    FROM sym s WHERE s.id IN (SELECT sym FROM part WHERE lpart >= ?1 AND lpart < ?3)
-     AND s.lname <> ?1 AND s.llast <> ?1
-  UNION ALL
-  SELECT s.pkg, s.id, s.ord, CASE WHEN instr(s.name, ?2) > 0 THEN 8 ELSE 9 END, length(s.name)
-    FROM sym s WHERE @TIER4@
-     AND s.lname <> ?1 AND s.llast <> ?1
-     AND NOT EXISTS (SELECT 1 FROM part WHERE part.sym = s.id AND lpart >= ?1 AND lpart < ?3)
-  UNION ALL
-  SELECT id, NULL, -1, 11, length(lpath) FROM pkg WHERE instr(lsummary, ?1) > 0
+  SELECT id, NULL, -1, 11, plen, pord FROM pkg WHERE instr(lsummary, ?1) > 0"""
+_T2 = """(s.name = ?2 OR (length(s.name) > length(?2) AND substr(s.name, length(s.name) - length(?2)) = '.' || ?2))"""
+_PREFIX = "EXISTS (SELECT 1 FROM part WHERE part.sym = s.id AND lpart >= ?1 AND lpart < ?3)"
+_ARMS = {
+    # tier 2: a whole name or its last part, few rows: read them all
+    "t2": ("s.id IN (SELECT id FROM sym WHERE lname = ?1 UNION SELECT id FROM sym WHERE llast = ?1)", _T2, 4),
+    # tier 3: a part starts with the query
+    "t3walk": ("s.lname <> ?1 AND s.llast <> ?1 AND " + _PREFIX, "instr(s.name, ?2) > 0", 6),
+    "t3range": ("s.id IN (SELECT sym FROM part WHERE lpart >= ?1 AND lpart < ?3) AND s.lname <> ?1 AND s.llast <> ?1",
+                "instr(s.name, ?2) > 0", 6),
+    # tier 4: the name holds the query and no part starts with it
+    "t4walk": ("instr(s.lname, ?1) > 0 AND s.lname <> ?1 AND s.llast <> ?1 AND NOT " + _PREFIX, "instr(s.name, ?2) > 0", 8),
+    "t4tri": ("s.id IN (SELECT rowid FROM symtri WHERE symtri MATCH ?4) AND instr(s.lname, ?1) > 0"
+              " AND s.lname <> ?1 AND s.llast <> ?1 AND NOT " + _PREFIX, "instr(s.name, ?2) > 0", 8),
+}
+
+
+def _arm(name):
+    where, exact, key = _ARMS[name]
+    out = []
+    for e, k in ((exact, key), ("NOT " + exact, key + 1)):
+        out.append("""
+  SELECT * FROM (SELECT s.pkg, s.id, s.ord, %d, s.len, s.pord FROM sym s
+    WHERE %s AND %s ORDER BY s.id LIMIT 50)""" % (k, where, e))
+    return "\n  UNION ALL".join(out)
+
+
+def _query(arms):
+    return """
+WITH c (pkg, sym, ord, key, len, pord) AS (""" + _PKG + "".join("\n  UNION ALL" + _arm(a) for a in arms) + """
 ), r AS (
-  SELECT c.key, c.len, c.ord, p.id AS pid, p.path, p.module, p.version, p.summary, s.name,
+  SELECT c.key, c.len, c.pord, c.ord, p.path, p.module, p.version, p.summary, s.name,
          row_number() OVER (PARTITION BY p.path, coalesce(s.name, '')
-                            ORDER BY c.key, c.len, p.path, p.id, c.ord) AS n
+                            ORDER BY c.key, c.len, c.pord, c.ord) AS n
     FROM c JOIN pkg p ON p.id = c.pkg LEFT JOIN sym s ON s.id = c.sym
 )
 SELECT path, module, version, name, key, summary FROM r WHERE n = 1
- ORDER BY key, len, path, pid, ord LIMIT 50
+ ORDER BY key, len, pord, ord LIMIT 50
 """
-QUERY_LONG = _QUERY.replace("@TIER4@", _TIER4_LONG)
-QUERY_SHORT = _QUERY.replace("@TIER4@", _TIER4_SHORT)
-# part's index needs the part table to hold every part once per symbol:
-# a symbol "a.a" has one part row "a"
+
+
+QUERY_LONG = _query(["t2", "t3range", "t4tri"])
+QUERY_SHORT = _query(["t2", "t3walk", "t4walk"])
+
+
+def _u16(s):
+    return len(s.encode("utf-16-le")) // 2
 
 
 def load(conn, packages):
     """Loads an index's packages (search/index.json's "packages") into a
     connection holding SCHEMA."""
-    p_rows, s_rows, part_rows = [], [], []
-    sid = 0
-    for i, e in enumerate(packages):
-        path = e["path"]
+    paths = [e["path"] for e in packages]
+    order = sorted(range(len(packages)), key=lambda i: (paths[i].encode("utf-16-be"), i))
+    pord = {i: k for k, i in enumerate(order)}
+    p_rows, syms, part_rows = [], [], []
+    seen = set()
+    for i in order:  # path order, so a repeated name keeps its first place
+        e = packages[i]
+        path = paths[i]
         last = path.rsplit("/", 1)[-1]
         summary = e.get("summary") or ""
-        p_rows.append((i, path, path.lower(), last, last.lower(), e["module"], e["version"], summary, summary.lower()))
+        p_rows.append((i, path, path.lower(), last, last.lower(), e["module"], e["version"], summary, summary.lower(),
+                       _u16(last.lower()), _u16(path.lower()), pord[i]))
         for j, s in enumerate(e.get("symbols") or []):
-            sid += 1
-            l = s.lower()
-            parts = l.split(".")
-            s_rows.append((sid, i, j, s, l, parts[-1]))
-            part_rows.extend((sid, x) for x in set(parts))
-    conn.executemany("INSERT INTO pkg VALUES (?,?,?,?,?,?,?,?,?)", p_rows)
-    conn.executemany("INSERT INTO sym VALUES (?,?,?,?,?,?)", s_rows)
+            if (path, s) in seen:
+                continue
+            seen.add((path, s))
+            syms.append((_u16(s), pord[i], j, i, s))
+    syms.sort()
+    s_rows = []
+    for sid, (n, po, j, i, s) in enumerate(syms, 1):
+        l = s.lower()
+        parts = l.split(".")
+        s_rows.append((sid, i, n, po, j, s, l, parts[-1]))
+        part_rows.extend((sid, x) for x in set(parts))
+    conn.executemany("INSERT INTO pkg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", p_rows)
+    conn.executemany("INSERT INTO sym VALUES (?,?,?,?,?,?,?,?)", s_rows)
     conn.executemany("INSERT INTO part VALUES (?,?)", part_rows)
     conn.execute("INSERT INTO symtri (symtri) VALUES ('rebuild')")
 
