@@ -18,7 +18,6 @@ use std/json
 
 const IDX: Bytes = embed("search.bin")
 const LIMIT: Int = 50
-const WALK: Int = 2048
 
 struct Ix {
   npkg: Int
@@ -60,6 +59,7 @@ struct Ix {
   ctrio: Int
   ctri: Int
   ctric: Int
+  walk: Int
 }
 
 fn u32(at: Int) -> Int { Int(binary.get_u32_le(IDX, at)) }
@@ -67,7 +67,7 @@ fn arr(base: Int, i: Int) -> Int { u32(base + i * 4) }
 fn sec(n: Int) -> Int { u32(40 + n * 4) }
 
 fn index() -> Ix {
-  Ix{npkg: u32(8), nsym: u32(12), nent: u32(16), ntri: u32(20), nhot: u32(24), pkgs: sec(0), strs: sec(1), ent: sec(2), dlow: sec(3), dup: sec(4), rev: sec(5), sym: sec(6), sparts: sec(7), owners: sec(8), posto: sec(9), post: sec(10), lasto: sec(11), last: sec(12), notlo: sec(13), notl: sec(14), names: sec(15), trik: sec(16), trio: sec(17), tri: sec(18), tric: sec(19), hotk: sec(20), hoto: sec(21), hot: sec(22), hott: sec(23), bytes: sec(24), pairs: sec(25), thoto: sec(26), thot: sec(27), thott: sec(28), nctri: u32(28), ctrik: sec(29), ctrio: sec(30), ctri: sec(31), ctric: sec(32)}
+  Ix{npkg: u32(8), nsym: u32(12), nent: u32(16), ntri: u32(20), nhot: u32(24), pkgs: sec(0), strs: sec(1), ent: sec(2), dlow: sec(3), dup: sec(4), rev: sec(5), sym: sec(6), sparts: sec(7), owners: sec(8), posto: sec(9), post: sec(10), lasto: sec(11), last: sec(12), notlo: sec(13), notl: sec(14), names: sec(15), trik: sec(16), trio: sec(17), tri: sec(18), tric: sec(19), hotk: sec(20), hoto: sec(21), hot: sec(22), hott: sec(23), bytes: sec(24), pairs: sec(25), thoto: sec(26), thot: sec(27), thott: sec(28), nctri: u32(28), ctrik: sec(29), ctrio: sec(30), ctri: sec(31), ctric: sec(32), walk: u32(32)}
 }
 
 // ---- reading in place
@@ -715,7 +715,7 @@ fn search(x: Ix, q: Str) -> List[Row] {
     // the first symbols in rank order feed every key
     var got: List[List[Int]] = []
     for _ in 0..10 { got.push([]) }
-    let n = if WALK < x.nsym { WALK } else { x.nsym }
+    let n = if x.walk < x.nsym { x.walk } else { x.nsym }
     for i in 0..n {
       let c = classify(x, i, t, t0, dot)
       if c >= 4 && got[c].len() < LIMIT { got[c].push(i) }

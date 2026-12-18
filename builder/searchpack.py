@@ -11,7 +11,7 @@ rank order. A query reads, for each of rank's symbol keys, only the
 postings that can hold that key's rows, merged in rank order until the key
 has its 50 (worker/main.xo).
 
-Layout: magic "XOSRCH02", then 8 counts (npkg nsym nent ntri nhot nctri 0 0),
+Layout: magic "XOSRCH02", then 8 counts (npkg nsym nent ntri nhot nctri walk 0),
 then the offsets of 33 sections, every integer a little endian u32:
 
      0 pkgs     npkg records of 14: path, module, version, summary, lpath,
@@ -56,11 +56,12 @@ import heapq
 import struct
 
 MAGIC = b"XOSRCH02"
-HOTN = 256
+WALK = 2048    # symbols every query tests in rank order before any index
+HOTN = 256     # a prefix range of more entries than this gets a hot list
 HOTK = 512
 HOTMAX = 8192  # a range of n entries keeps min(HOTMAX, max(HOTK, n / 4))
-TRIN = 4096   # a trigram held by more entries than this gets a hot list
-TRIK = 1024  # of its first TRIK symbols
+TRIN = 4096    # a trigram held by more entries than this gets a hot list
+TRIK = 1024    # of its first TRIK symbols
 
 
 def _u16(s):
@@ -79,7 +80,9 @@ def _lists(ls):
     return _u32s(off), _u32s(flat)
 
 
-def pack(packages):
+def pack(packages, walk=WALK, hotn=HOTN, hotmin=HOTK, hotmax=HOTMAX, trin=TRIN, trimax=TRIK):
+    """the packed index; the limits are parameters so a small index's tests
+    take every path a large one does"""
     paths = [e["path"] for e in packages]
     if len(set(paths)) != len(paths):
         raise ValueError("searchpack: an index path repeats")
@@ -181,12 +184,12 @@ def pack(packages):
                 else:
                     hi = mid
             e = lo
-            if e - k <= HOTN:
+            if e - k <= hotn:
                 break  # longer prefixes select fewer
             ranges.add((k, e))
     hotk, hots, hott = [], [], []
     for a, b in sorted(ranges):
-        lim = min(HOTMAX, max(HOTK, (b - a) // 4))
+        lim = min(hotmax, max(hotmin, (b - a) // 4))
         out, lastid = [], -1
         for i in heapq.merge(*[post[k] for k in range(a, b)]):
             if i != lastid:
@@ -202,7 +205,7 @@ def pack(packages):
     thot, thott = [], []
     for g in trik:
         ks = tri[g]
-        if len(ks) <= TRIN:
+        if len(ks) <= trin:
             thot.append([])
             thott.append(0)
             continue
@@ -211,10 +214,10 @@ def pack(packages):
             if i != lastid:
                 out.append(i)
                 lastid = i
-                if len(out) >= TRIK:
+                if len(out) >= trimax:
                     break
         thot.append(out)
-        thott.append(1 if len(out) >= TRIK else 0)
+        thott.append(1 if len(out) >= trimax else 0)
     # case-sensitive trigrams with an upper case byte, as written
     ctri = {}
     for k, p in enumerate(ents):
@@ -270,7 +273,7 @@ def pack(packages):
         at = (at + 3) & ~3
         starts.append(at)
         at += len(s)
-    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk) // 2, len(ctrik), 0, 0]) + _u32s(starts))
+    out = bytearray(MAGIC + _u32s([len(pk), len(names), len(ents), len(trik), len(hotk) // 2, len(ctrik), walk, 0]) + _u32s(starts))
     for st, s in zip(starts, secs):
         out.extend(b"\0" * (st - len(out)))
         out.extend(s)
