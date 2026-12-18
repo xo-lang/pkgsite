@@ -67,9 +67,7 @@ for path in sorted(pages):
                 status[target] = get(target)[0]
             if status[target] != 200:
                 problems["broken link"].append("%s -> %s (%d)" % (path, href, status[target]))
-# the search index's base file, by its hashed name (task #1219)
-searchbase = sorted("/search/" + f for f in os.listdir(os.path.join(site, "search")) if f.startswith("base.")) if os.path.isdir(os.path.join(site, "search")) else []
-for j in ["/catalog.json"] + searchbase:
+for j in ["/catalog.json"]:
     st, ct, body = get(j)
     try: json.loads(body); ok = st == 200
     except ValueError: ok = False

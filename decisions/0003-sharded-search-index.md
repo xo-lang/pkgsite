@@ -1,7 +1,8 @@
 # 0003: sharded search index under content-hashed names
 
-Status: accepted (task #1219; owner decision 2026-12-03, xw #621: the lead
-pushes it without a further owner OK)
+Status: Superseded by [0004](0004-search-worker.md) (task #2402). Was
+accepted (task #1219; owner decision 2026-12-03, xw #621: the lead pushes
+it without a further owner OK).
 
 ## Context
 

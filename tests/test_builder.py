@@ -4,10 +4,11 @@ python3 -E -s -m unittest discover -s tests -t ."""
 import json
 import os
 import shutil
+import struct
 import tempfile
 import unittest
 
-from builder import build, license as lic, paths, render, xotool
+from builder import build, license as lic, paths, render, searchpack, xotool
 
 MIT = """MIT License
 
@@ -312,6 +313,31 @@ class FeedTest(unittest.TestCase):
         grown = json.loads(json.dumps(loaded))
         grown["modules"]["a.org/o"] = {"versions": ["v0.1.0"], "builds": {}}
         self.assertEqual(build.shrunk(before, grown), [])
+
+    def test_finish_writes_the_search_pack_not_shards(self):
+        # task #2402: the home page asks the search Worker; finish packs its
+        # index to a path outside the site and writes no search/ files
+        cat = {"schema": 1, "std": {"version": "v0.64.1", "modules": [
+            {"path": "std/json", "summary": "JSON.", "symbols": ["decode", "Value.get"]}]},
+            "modules": {"a.org/m": {"versions": ["v1.0.0"], "builds": {"v1.0.0": {
+                "docs": True, "packages": [""], "symbols": {"a.org/m": ["Client", "Client.get"]}}}}}}
+        d = tempfile.mkdtemp()
+        try:
+            site, pack = os.path.join(d, "site"), os.path.join(d, "search.bin")
+            build.finish(site, cat, set(), search_pack=pack)
+            self.assertFalse(os.path.exists(os.path.join(site, "search")), "finish wrote static search files")
+            with open(pack, "rb") as f:
+                b = f.read()
+            self.assertEqual(b[:8], searchpack.MAGIC)
+            self.assertEqual(struct.unpack_from("<2I", b, 8), (2, 4), "packages, symbols")
+            with open(os.path.join(site, "index.html"), encoding="utf-8") as f:
+                home = f.read()
+            self.assertIn('fetch("/api/search?q="', home)
+            self.assertNotIn("@SEARCH@", home)
+            build.finish(os.path.join(d, "site2"), cat, set())
+            self.assertEqual(sorted(os.listdir(d)), ["search.bin", "site", "site2"], "a finish without search_pack wrote a pack")
+        finally:
+            shutil.rmtree(d)
 
     def test_catalog_cap_fits_the_catalog(self):
         # the full catalog was 70 MiB on 2026-12-16

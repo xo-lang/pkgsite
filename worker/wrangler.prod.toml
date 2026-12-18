@@ -1,0 +1,9 @@
+# pkg.xolang.org search Worker, live (xo ADR 0832 step 1b; owner ask #960,
+# 2026-12-18), at /api/search?q= (live.mjs maps it to worker.mjs's
+# /search); the static index under /search/... stays on R2 as the fallback.
+name = "xo-search"
+main = "live.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "pkg.xolang.org/api/search*", zone_name = "xolang.org" }]
