@@ -56,6 +56,23 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("catalog.json is missing", r.stderr)
 
+    def test_pages_only(self):
+        # task #2445: an older release's std pages, no catalog.json or
+        # index.html, published only when the run says so
+        with tempfile.TemporaryDirectory() as d:
+            make(d, ["std/xml@v0.61.0/index.html", "std/term@v0.61.0/index.html"])
+            r = run(d)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("catalog.json is missing", r.stderr)
+            r = run(d, PUBLISH_PAGES_ONLY="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            keys = [l.split("\t")[0][4:] for l in r.stdout.splitlines() if l.startswith("put ")]
+            self.assertEqual(keys, ["std/term@v0.61.0/index.html", "std/xml@v0.61.0/index.html"])
+            # a site that has a catalog is not pages only
+            make(d, ["catalog.json"])
+            r = run(d, PUBLISH_PAGES_ONLY="1")
+            self.assertEqual(r.returncode, 2)
+
     def test_needs_credentials_and_an_r2_endpoint(self):
         with tempfile.TemporaryDirectory() as d:
             make(d, ["catalog.json"])

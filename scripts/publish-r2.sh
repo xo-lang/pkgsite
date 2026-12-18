@@ -14,6 +14,8 @@
 #   PUBLISH_ALL=1 send every page, not only those that differ from the bucket
 #   PUBLISH_LISTING  a list-objects-v2 [key, etag] listing to compare against
 #                 instead of asking the bucket
+#   PUBLISH_PAGES_ONLY=1  the site is pages only (--std-pages-only): no
+#                 catalog.json or index.html, so none is sent
 #   PUBLISH_HEAD_MAX  up to this many pages (default 5000) are compared by a
 #                 head-object each, PUBLISH_JOBS at a time; more, by one
 #                 listing of the whole bucket
@@ -22,7 +24,15 @@
 # what is already built, so it must never name a page that is not there yet.
 set -eu
 site=${1:?usage: publish-r2.sh SITE}
-[ -f "$site/catalog.json" ] || { echo "publish-r2: $site/catalog.json is missing; not a built site" >&2; exit 2; }
+# a built site has catalog.json; a pages-only build (an older release's std
+# pages, task #2445) has none and must say so with PUBLISH_PAGES_ONLY=1
+if [ "${PUBLISH_PAGES_ONLY:-0}" = 1 ]; then
+  for f in catalog.json index.html; do
+    [ ! -e "$site/$f" ] || { echo "publish-r2: PUBLISH_PAGES_ONLY=1 but $site/$f is there" >&2; exit 2; }
+  done
+else
+  [ -f "$site/catalog.json" ] || { echo "publish-r2: $site/catalog.json is missing; not a built site" >&2; exit 2; }
+fi
 bucket=${R2_BUCKET:-xo-pkgsite}
 if [ "${DRY_RUN:-0}" != 1 ]; then
   : "${R2_ACCESS_KEY_ID:?publish-r2: R2_ACCESS_KEY_ID is not set}"

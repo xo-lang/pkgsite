@@ -30,6 +30,14 @@ on:
         description: "with std: main's one-line summary per module, a JSON object {NAME: SENTENCE}, shown where the release's first sentence is over 90 characters (pkgsite-std.sh passes it)"
         required: false
         default: ""
+      std_pages_only:
+        description: "with xo_version: render only that release's versioned std pages (an older release's backfill): no catalog, home page, std index, search or latest redirect"
+        type: boolean
+        default: false
+      xo_version:
+        description: "the xo release this run installs (vX.Y.Z), in place of the XO_VERSION variable, for this run only (std_pages_only)"
+        required: false
+        default: ""
       merge_catalog_run:
         description: "restore: a build run id whose site artifact's catalog.json is folded into the published catalog"
         required: false
@@ -76,7 +84,8 @@ jobs:
     outputs:
       built: ${{ steps.build.outputs.built }}
     env:
-      XO_VERSION: ${{ vars.XO_VERSION || 'v0.49.1' }}
+      XO_VERSION: ${{ inputs.xo_version || vars.XO_VERSION || 'v0.49.1' }}
+      STD_PAGES_ONLY: ${{ inputs.std_pages_only }}
       # versions built per run; the rest wait for the next run (the job has 60 minutes)
       PKGSITE_MAX: ${{ vars.PKGSITE_MAX || '400' }}
       XO_SUMDB: ${{ vars.XO_SUMDB }}
@@ -127,13 +136,14 @@ jobs:
           # the build fails when neither works
           for m in $MODULES; do set -- "$@" --module "$m"; done
           if [ "$STD" = "true" ]; then set -- "$@" --std --std-status "$STD_STATUS" --std-synopses "$STD_SYNOPSES"; fi
+          if [ "$STD_PAGES_ONLY" = "true" ]; then set -- "$@" --std-pages-only --std-synopses "$STD_SYNOPSES"; fi
           if [ -n "$MERGE_RUN" ]; then set -- "$@" --merge-catalog "$RUNNER_TEMP/restore/catalog.json"; fi
           if [ "$ALLOW_SHRINK" = "true" ]; then set -- "$@" --allow-shrink; fi
           mkdir -p searchpack
           python3 -E -s -m builder.build "$@"
           # --advance writes state/position.json (feed runs only); the
           # position is committed only after the publish job uploaded the site
-          if [ -f site/catalog.json ]; then echo "built=1" >> "$GITHUB_OUTPUT"; fi
+          if [ -f site/catalog.json ] || { [ "$STD_PAGES_ONLY" = "true" ] && [ -d site/std ]; }; then echo "built=1" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: site
@@ -289,6 +299,8 @@ jobs:
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       R2_BUCKET: xo-pkgsite
       PUBLISH_JOBS: 32
+      # a pages-only run's site has no catalog.json or index.html (#2445)
+      PUBLISH_PAGES_ONLY: ${{ inputs.std_pages_only && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -316,7 +328,8 @@ jobs:
     # index packed into it, on pkg.xolang.org/api/search*: after the publish, so
     # every row it answers links to a page already on R2
     needs: [build, rebuild-finish, publish]
-    if: ${{ !cancelled() && needs.publish.outputs.published == '1' && github.ref == 'refs/heads/main' }}
+    # (a pages-only run packs no index: nothing to deploy)
+    if: ${{ !cancelled() && needs.publish.outputs.published == '1' && github.ref == 'refs/heads/main' && !inputs.std_pages_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
