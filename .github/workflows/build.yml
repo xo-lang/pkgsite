@@ -12,6 +12,18 @@ name: build
 on:
   schedule:
     - cron: "*/30 * * * *"
+  # a merge that changes the build runs it at once instead of at the next
+  # scheduled run, which GitHub started every 5 to 6 hours on 2026-12-18
+  # (task #2462). It is a feed run, as the schedule's: it waits in the
+  # build concurrency group below, never beside another build, and the
+  # heartbeat's own commits (state/ only) do not match these paths.
+  push:
+    branches: [main]
+    paths:
+      - "builder/**"
+      - "worker/**"
+      - "scripts/**"
+      - ".github/**"
   workflow_dispatch:
     inputs:
       modules:
@@ -67,6 +79,8 @@ on:
 permissions:
   contents: read
 
+# one build at a time, whatever started it (schedule, push, dispatch); a
+# run waits for the one in progress and is never cancelled by a newer one
 concurrency:
   group: build
   cancel-in-progress: false
@@ -396,10 +410,10 @@ jobs:
     # feed position once the publish job uploaded the pages built from it,
     # so a failed or skipped publish is built again on the next run. It
     # reads only position.json from the build, never the pages.
-    # a scheduled run, or a dispatched one that read the feed (no modules
-    # named): both advance the position
+    # a scheduled run, a push's run, or a dispatched one that read the
+    # feed (no modules named): all advance the position
     # (never a rebuild: the build job is skipped then)
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.modules == '' && inputs.rebuild == '')) && needs.build.result == 'success' && needs.publish.result != 'failure' }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.modules == '' && inputs.rebuild == '')) && needs.build.result == 'success' && needs.publish.result != 'failure' }}
     needs: [build, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
