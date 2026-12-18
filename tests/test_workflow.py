@@ -30,6 +30,27 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(lines[1], "::warning::x")
         self.assertEqual(lines[2], "::%s::" % m.group(1), "commands resume with the same token")
 
+    def test_push_runs_in_the_build_group(self):
+        # task #2462: a merge that changes the build runs it, on main only,
+        # in the one concurrency group every build waits in, and its run
+        # advances the feed position like a scheduled one
+        with open(os.path.join(ROOT, ".github", "workflows", "build.yml")) as f:
+            text = f.read()
+        on = text[text.index("\non:\n"):text.index("\njobs:\n")]
+        m = re.search(r"\n  push:\n((?:    .*\n|      .*\n)+)", on)
+        self.assertTrue(m, "no push trigger")
+        push = m.group(1)
+        self.assertIn("branches: [main]", push)
+        paths = re.findall(r'- "([^"]+)"', push)
+        self.assertEqual(sorted(paths), sorted(["builder/**", "worker/**", "scripts/**", ".github/**"]))
+        self.assertFalse(any(p.startswith("state") for p in paths), "the heartbeat's state/ commits would start runs")
+        # one workflow-level group, no job-level group beside it
+        self.assertRegex(text, r"\nconcurrency:\n  group: build\n  cancel-in-progress: false\n")
+        self.assertEqual(len(re.findall(r"^\s+concurrency:", text, re.M)), 0, "a job-level concurrency group")
+        hb = text[text.index("\n  heartbeat:\n"):]
+        cond = re.search(r"\n    if: (.*)", hb).group(1)
+        self.assertIn("github.event_name == 'push'", cond)
+
 
 if __name__ == "__main__":
     unittest.main()
