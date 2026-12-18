@@ -6,20 +6,30 @@ rows they show. The synthetic index uses a small shard limit, gram limit,
 page and chunk so every path is taken: split shards, the q/ answers, and
 under x/ extended grams, lists of several pages and many chunks. PKGSITE_SEARCH_INDEX=FILE (a published
 search/index.json) runs the same comparison on that index with the real
-limit and checks a typical first search fetches under 1 MB."""
+limit and checks a typical first search fetches under 1 MB.
+
+The same queries run against search as SQL (builder/searchdb.py, xo ADR
+0832): SQLite here, the search Worker's D1 when PKGSITE_SEARCH_URL names
+it (its /search?q= answers {"rows": [[path, module, version, symbol or
+null, key, summary]...]}). Both must give rank's rows of the single-index
+script exactly (tests/search_rank.js)."""
 
 import json
 import os
 import random
+import sqlite3
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from builder import build, search  # noqa: E402
+from builder import build, search, searchdb  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORDS = ["account", "acc", "client", "create", "createbucket", "bucket", "get", "get_object", "list", "len", "map",
@@ -98,6 +108,93 @@ def compare(pkgs, qs, d):
     return base, files, json.loads(r.stdout)
 
 
+EDGE = ["Client", "client", "CLIENT", "get", "GET", "Get", "x", "X", "a.b", "Bucket.Get", ".", "..", "a..", '"', "'", "%", "_", "%_",
+        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand"]
+
+
+def reference(pkgs, qs, d):
+    """rank's rows of the single-index script for each query."""
+    with open(os.path.join(d, "ref-index.json"), "w", encoding="utf-8") as f:
+        json.dump({"schema": 1, "packages": pkgs}, f)
+    with open(os.path.join(d, "ref-queries.json"), "w", encoding="utf-8") as f:
+        json.dump(qs, f)
+    r = subprocess.run(["node", "--max-old-space-size=8192", os.path.join(HERE, "search_rank.js"),
+                        os.path.join(d, "ref-index.json"), os.path.join(d, "ref-queries.json")],
+                       capture_output=True, text=True, timeout=3000)
+    if r.returncode != 0:
+        raise AssertionError(r.stderr[-2000:])
+    return {q: [tuple(x) for x in rows] for q, rows in json.loads(r.stdout).items()}
+
+
+def database(pkgs):
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(searchdb.SCHEMA)
+    searchdb.load(conn, pkgs)
+    return conn
+
+
+def differ(want, got_for):
+    """The queries whose rows differ: (query, want, got), first rows only."""
+    out = []
+    for q, rows in want.items():
+        got = got_for(q)
+        if got != rows:
+            i = next((k for k, (a, b) in enumerate(zip(rows, got)) if a != b), min(len(rows), len(got)))
+            out.append((q, len(rows), len(got), i, rows[i:i + 2], got[i:i + 2]))
+    return out
+
+
+def worker_rows(base, q):
+    with urllib.request.urlopen(base.rstrip("/") + "/search?q=" + urllib.parse.quote(q, safe=""), timeout=60) as r:
+        return [tuple(x) for x in json.load(r)["rows"]]
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class SearchDbTest(unittest.TestCase):
+    def test_sql_ranks_as_the_single_index(self):
+        pkgs = fixture()
+        # ties the fixture may miss: equal names in one package, an equal
+        # path's name in two, a symbol that is a whole dotted name
+        pkgs[5]["symbols"] = ["Get", "get", "Get", "Map.get", "List.get", "a.get.b", "Get.Get"] + pkgs[5]["symbols"]
+        pkgs[6]["path"] = pkgs[6]["module"] + "/get"
+        pkgs[7]["path"] = pkgs[7]["module"] + "/GET"
+        pkgs[8]["summary"] = "Package get gets `get`."
+        qs = sorted(set(queries(pkgs) + EDGE))
+        with tempfile.TemporaryDirectory() as d:
+            want = reference(pkgs, qs, d)
+        self.assertGreater(sum(1 for rows in want.values() if len(rows) == 50), 5, "few queries reach the 50 row limit")
+        self.assertEqual(set(r[4] for rows in want.values() for r in rows), set(range(12)) - {10}, "a tier or case was not taken")
+        conn = database(pkgs)
+        self.assertEqual(differ(want, lambda q: searchdb.search(conn, q)), [])
+
+    def test_short_and_long_statements_agree(self):
+        # a 3 character query takes the trigram index for tier 4, a shorter
+        # one scans: the scan must give what the index gives
+        pkgs = fixture()
+        conn = database(pkgs)
+        for q in ["get", "ecode", "ccount", "x.y", "Cli", "a.b"]:
+            st, args = searchdb.statement(q)
+            self.assertIs(st, searchdb.QUERY_LONG)
+            self.assertEqual([tuple(r) for r in conn.execute(searchdb.QUERY_SHORT, args[:3])], searchdb.search(conn, q), q)
+
+
+@unittest.skipUnless(shutil.which("node") and os.environ.get("PKGSITE_SEARCH_URL"), "needs node and PKGSITE_SEARCH_URL")
+class SearchWorkerTest(unittest.TestCase):
+    def test_worker_ranks_as_the_single_index(self):
+        # the Worker's D1 holds the index of PKGSITE_SEARCH_INDEX, or else
+        # of the fixture this suite would load into it
+        if os.environ.get("PKGSITE_SEARCH_INDEX"):
+            with open(os.environ["PKGSITE_SEARCH_INDEX"], encoding="utf-8") as f:
+                pkgs = json.load(f)["packages"]
+        else:
+            pkgs = fixture()
+        qs = sorted(set(queries(pkgs, 1219) + TYPICAL + EDGE))
+        with tempfile.TemporaryDirectory() as d:
+            want = reference(pkgs, qs, d)
+        base = os.environ["PKGSITE_SEARCH_URL"]
+        self.assertEqual(differ(want, lambda q: worker_rows(base, q))[:3], [])
+
+
 @unittest.skipUnless(shutil.which("node"), "needs node")
 class SearchShardsTest(unittest.TestCase):
     SMALL = {"LIMIT": 1500, "EXT": 60, "PAGE": 16, "CH": 8}
@@ -159,6 +256,22 @@ class LiveIndexTest(unittest.TestCase):
         sizes = {q: n for q, n, _ in out["fetched"]}
         over = sorted((sizes[q], q) for q in TYPICAL if sizes[q] >= 1 << 20)
         self.assertEqual(over, [], "a typical first search fetched 1 MB or more")
+        with tempfile.TemporaryDirectory() as d:
+            want = reference(pkgs, qs, d)
+        t0 = time.perf_counter()
+        conn = database(pkgs)
+        load_s = time.perf_counter() - t0
+        times = []
+
+        def timed(q):
+            t = time.perf_counter()
+            rows = searchdb.search(conn, q)
+            times.append(time.perf_counter() - t)
+            return rows
+        self.assertEqual(differ(want, timed)[:3], [], "SQL rows differ")
+        times.sort()
+        print("live index as SQL: loaded in %.1f s; %d queries, median %.1f ms, p90 %.1f ms, max %.1f ms" % (
+            load_s, len(times), times[len(times) // 2] * 1e3, times[len(times) * 9 // 10] * 1e3, times[-1] * 1e3))
         allq = sorted(n for _, n, _ in out["fetched"])
         print("live index: %d queries, first search median %d bytes, p90 %d, under 1 MB %d" % (
             len(allq), allq[len(allq) // 2], allq[len(allq) * 9 // 10], sum(1 for n in allq if n < 1 << 20)))
