@@ -61,7 +61,10 @@ trigram's list and checks the case of each entry.
 """
 
 import heapq
+import json
+import os
 import struct
+import sys
 
 MAGIC = b"XOSRCH03"
 WALK = 2048    # symbols every query tests in rank order before any index
@@ -324,11 +327,60 @@ def core_module(component):
     return component[i:i + n]
 
 
+# the files of worker/ a deploy sends or builds from; with the xo release
+# and search.bin they name the deployed Worker (deploy_id)
+WORKER_FILES = ("main.xo", "xo.mod", "worker.mjs", "live.mjs", "wrangler.prod.toml", "search.bin")
+LIVE_URL = "https://pkg.xolang.org/api/search?q=xml"
+
+
+def deploy_id(xo_version, worker_dir):
+    """A hash of everything the deployed Worker is made from: the xo
+    release that builds it, search.bin and the Worker's files."""
+    import hashlib
+    h = hashlib.sha256(b"xo " + xo_version.encode() + b"\n")
+    for name in WORKER_FILES:
+        with open(os.path.join(worker_dir, name), "rb") as f:
+            b = f.read()
+        h.update(b"%s %d\n" % (name.encode(), len(b)))
+        h.update(b)
+    return h.hexdigest()[:32]
+
+
+def live_id(url=LIVE_URL, timeout=30):
+    """The deploy ID the live Worker answers in x-search-pack, or "" when
+    it gives none or does not answer."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "pkgsite-build"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.headers.get("x-search-pack", "") or ""
+    except Exception as e:
+        print("searchpack: %s: %s" % (url, e), file=sys.stderr)
+        return ""
+
+
+def deploy_plan(xo_version, worker_dir, url=LIVE_URL):
+    """Writes worker_dir/pack-id.mjs and says whether to deploy: not when
+    the live Worker already answers this ID (an unchanged pack and
+    Worker), else yes (a change, an older Worker without the header, or
+    no answer)."""
+    want = deploy_id(xo_version, worker_dir)
+    with open(os.path.join(worker_dir, "pack-id.mjs"), "w", encoding="utf-8") as f:
+        f.write("// written by builder/searchpack.py deploy_plan\nexport default %s;\n" % json.dumps(want))
+    have = live_id(url)
+    return want, have, want != have
+
+
 if __name__ == "__main__":
     # python3 -m builder.searchpack INDEX.json OUT.bin: pack a package list
     # python3 -m builder.searchpack --core COMPONENT.wasm OUT.wasm: its core module
-    import json
-    import sys
+    if sys.argv[1] == "--deploy-plan":
+        # --deploy-plan XO_VERSION WORKER_DIR [URL]: GITHUB_OUTPUT lines
+        want, have, go = deploy_plan(sys.argv[2], sys.argv[3], *sys.argv[4:5])
+        print("searchpack: deploy id %s, live %s" % (want, have or "none"), file=sys.stderr)
+        print("id=%s" % want)
+        print("deploy=%d" % (1 if go else 0))
+        sys.exit(0)
     if sys.argv[1] == "--core":
         with open(sys.argv[2], "rb") as f:
             core = core_module(f.read())
