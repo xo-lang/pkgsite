@@ -14,10 +14,11 @@
 #   PUBLISH_ALL=1 send every page, not only those that differ from the bucket
 #   PUBLISH_LISTING  a list-objects-v2 [key, etag] listing to compare against
 #                 instead of asking the bucket
+#   PUBLISH_HEAD_MAX  up to this many pages (default 5000) are compared by a
+#                 head-object each, PUBLISH_JOBS at a time; more, by one
+#                 listing of the whole bucket
 #
-# Order: every page first (the search index's files among them), then
-# index.html, which names the search index's base file, and last
-# catalog.json. The next build reads the published catalog.json to know
+# Order: every page first, then index.html, and last catalog.json. The next build reads the published catalog.json to know
 # what is already built, so it must never name a page that is not there yet.
 set -eu
 site=${1:?usage: publish-r2.sh SITE}
@@ -40,7 +41,6 @@ fi
 
 ctype() {
   case $1 in
-    search/*.js) echo "application/json" ;;
     *.html) echo "text/html; charset=utf-8" ;;
     *.json) echo "application/json" ;;
     *.css) echo "text/css; charset=utf-8" ;;
@@ -54,13 +54,8 @@ ctype() {
 # every file is cached briefly: a version's pages are rebuilt whenever the
 # renderer changes (the std pages on every --std run), and a day-long cache
 # kept the old pages live for a day after the 2026-11-11 restyle
-# except the search index's files (task #1219), named by their content's
-# hash: never rewritten, cached for a year
 cache() {
-  case $1 in
-    search/*.js) echo "public, max-age=31536000, immutable" ;;
-    *) echo "public, max-age=300" ;;
-  esac
+  echo "public, max-age=300"
 }
 
 n=0
@@ -92,13 +87,31 @@ pages=$(printf '%s\n' "$list" | while IFS= read -r f; do
   printf '%s\n' "$f"
 done)
 # only the pages whose bytes differ from the bucket's (decision 0002):
-# one listing of the bucket, then each page's MD5 against its object's
-# ETag. PUBLISH_ALL=1 sends every page; PUBLISH_LISTING names a listing
-# file to use instead of asking the bucket (the tests, a dry run).
+# each page's MD5 against its object's ETag. A build's few pages are
+# asked for by a head-object each, PUBLISH_JOBS at a time; past
+# PUBLISH_HEAD_MAX pages, one listing of the whole bucket is cheaper (it
+# held 46432 search files besides the pages, task #2402). PUBLISH_ALL=1
+# sends every page; PUBLISH_LISTING names a listing file to use instead
+# of asking the bucket (the tests, a dry run).
 total=$(printf '%s\n' "$pages" | grep -c . || true)
 if [ "${PUBLISH_ALL:-0}" != 1 ] && [ -n "$pages" ]; then
   listing=${PUBLISH_LISTING:-}
-  if [ -z "$listing" ] && [ "${DRY_RUN:-0}" != 1 ]; then
+  if [ -z "$listing" ] && [ "${DRY_RUN:-0}" != 1 ] && [ "$total" -le "${PUBLISH_HEAD_MAX:-5000}" ]; then
+    listing=$(mktemp)
+    # KEY<TAB>ETAG for each page the bucket has; a 404 is a page it has
+    # not; any other failure stops the publish before an upload
+    printf '%s\n' "$pages" | PUBLISH_BUCKET=$bucket xargs -P "${PUBLISH_JOBS:-16}" -n 1 sh -c '
+      err=$(mktemp)
+      if e=$(aws s3api head-object --endpoint-url "$R2_ENDPOINT" --bucket "$PUBLISH_BUCKET" --key "$1" \
+               --query ETag --output text 2>"$err"); then
+        printf "%s\t%s\n" "$1" "$e"
+      elif grep -q "(404)" "$err"; then
+        :
+      else
+        cat "$err" >&2; rm -f "$err"; exit 255
+      fi
+      rm -f "$err"' _ > "$listing"
+  elif [ -z "$listing" ] && [ "${DRY_RUN:-0}" != 1 ]; then
     listing=$(mktemp)
     aws s3api list-objects-v2 --endpoint-url "$R2_ENDPOINT" --bucket "$bucket" \
       --query 'Contents[].[Key,ETag]' --output json > "$listing"
@@ -108,26 +121,6 @@ if [ "${PUBLISH_ALL:-0}" != 1 ] && [ -n "$pages" ]; then
   fi
 fi
 skipped=$((total - $(printf '%s\n' "$pages" | grep -c . || true)))
-# the search index's files (tens of thousands, task #1219) go first in one
-# aws s3 cp of a staging tree of hard links: one process with 64 requests
-# in flight, where a put-object process each would take an hour. They all
-# have the same type and cache, and nothing names them before index.html.
-if [ "${DRY_RUN:-0}" != 1 ] && [ "${PUBLISH_JOBS:-16}" -gt 1 ] && printf '%s\n' "$pages" | grep -q '^search/.*\.js$'; then
-  stage=$(mktemp -d)
-  cfg=$(mktemp)
-  trap 'rm -rf "$stage" "$cfg"' EXIT
-  printf '[default]\ns3 =\n  max_concurrent_requests = 64\n' > "$cfg"
-  printf '%s\n' "$pages" | grep '^search/.*\.js$' | while IFS= read -r f; do
-    mkdir -p "$stage/$(dirname "$f")"
-    ln "$site/$f" "$stage/$f" 2>/dev/null || cp "$site/$f" "$stage/$f"
-  done
-  ns=$(printf '%s\n' "$pages" | grep -c '^search/.*\.js$')
-  AWS_CONFIG_FILE=$cfg aws s3 cp "$stage/search" "s3://$bucket/search" --recursive --only-show-errors \
-    --endpoint-url "$R2_ENDPOINT" --content-type application/json \
-    --cache-control "public, max-age=31536000, immutable"
-  pages=$(printf '%s\n' "$pages" | grep -v '^search/.*\.js$' || true)
-  n=$ns
-fi
 if [ "${DRY_RUN:-0}" = 1 ] || [ "${PUBLISH_JOBS:-16}" -le 1 ]; then
   while IFS= read -r f; do
     [ -n "$f" ] && put "$f"
@@ -144,7 +137,6 @@ elif [ -n "$pages" ]; then
       f=$1
       c="public, max-age=300"
       case $f in
-        search/*.js) t="application/json" c="public, max-age=31536000, immutable" ;;
         *.html) t="text/html; charset=utf-8" ;; *.json) t="application/json" ;;
         *.css) t="text/css; charset=utf-8" ;; *.js) t="text/javascript; charset=utf-8" ;;
         *.svg) t="image/svg+xml" ;; *.txt) t="text/plain; charset=utf-8" ;; *) t="application/octet-stream" ;;
