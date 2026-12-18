@@ -111,6 +111,22 @@ Symbols are anchored by their exact name (`#Client.get`).
 The search index layout is decision
 [0003](decisions/0003-sharded-search-index.md).
 
+Search in one Worker (xo ADR 0832 step 1b): builder/searchpack.py packs
+the search index into one file (symbols in rank order over a dictionary
+of their parts, rank-order postings, trigram and hot-list tables) that
+worker/main.xo, an Xo `wasi:http` component, embeds and answers
+`/search?q=` from, ranked as the home page's script ranks.
+worker/worker.mjs serves its core module in a Worker. To build it:
+
+    python3 -E -s -m builder.searchpack search/index.json worker/search.bin
+    cd worker && xo build --targets=wasip2/wasm -o search.wasm .
+
+and take core.wasm, the component's first section (tests/test_search_shards.py's
+`worker_answers` shows how). tests/test_search_shards.py runs the same
+queries against the static shards, against the Worker built from its
+fixture under node (needs xo on PATH or `PKGSITE_XO`), and against a
+deployed Worker when `PKGSITE_SEARCH_URL` names it.
+
 ## Running it locally
 
     python3 -E -s -m unittest discover -s tests -t .

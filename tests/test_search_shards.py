@@ -6,7 +6,15 @@ rows they show. The synthetic index uses a small shard limit, gram limit,
 page and chunk so every path is taken: split shards, the q/ answers, and
 under x/ extended grams, lists of several pages and many chunks. PKGSITE_SEARCH_INDEX=FILE (a published
 search/index.json) runs the same comparison on that index with the real
-limit and checks a typical first search fetches under 1 MB."""
+limit and checks a typical first search fetches under 1 MB.
+
+The same queries run against the search Worker (worker/main.xo, xo ADR
+0832 step 1b), whose /search?q= answers {"rows": [[path, module, version,
+symbol or null, key, summary]...]} from the index builder/searchpack.py
+packs into it: built from the fixture with xo and run under node
+(tests/worker_run.mjs) when an xo is at hand, and deployed when
+PKGSITE_SEARCH_URL names it. It must give rank's rows of the single-index
+script exactly (tests/search_rank.js)."""
 
 import json
 import os
@@ -15,11 +23,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import struct
+import time
 import unittest
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from builder import build, search  # noqa: E402
+from builder import build, search, searchpack  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORDS = ["account", "acc", "client", "create", "createbucket", "bucket", "get", "get_object", "list", "len", "map",
@@ -96,6 +108,168 @@ def compare(pkgs, qs, d):
     if r.returncode != 0:
         raise AssertionError(r.stderr[-2000:])
     return base, files, json.loads(r.stdout)
+
+
+EDGE = ["Client", "client", "CLIENT", "get", "GET", "Get", "x", "X", "a.b", "Bucket.Get", ".", "..", "a..", '"', "'", "%", "_", "%_",
+        "*", "[a]", "\\", "e\u0301", "\u00e9", "\u0130", "\u03a3", "\u0391\u03a3", "\u0391\u03a3 x", "x\u0130", "  get  ", "m1/", "/", "example", "does", "Package", "zzzq.brand",
+        # spanning a dot: a part's end, whole middle parts, the next part's start
+        "x.get", "nt.cre", "t.get_", "e.g", "s.Get", "Pages.next", ".next_page", "get.", "Client.Get", "List.Len", "y.z",
+        "ient.list_e", "a.b.c.d", "Client.list_experiment_templates.x",
+        # sparse exact keys and case: rows written as typed are few or none
+        "DES", "Nex", "NexT", "googlecl", "GoogleCl", "acco", "eOPT", "De", "NE", "D", "dES"]
+
+
+def reference(pkgs, qs, d):
+    """rank's rows of the single-index script for each query."""
+    with open(os.path.join(d, "ref-index.json"), "w", encoding="utf-8") as f:
+        json.dump({"schema": 1, "packages": pkgs}, f)
+    with open(os.path.join(d, "ref-queries.json"), "w", encoding="utf-8") as f:
+        json.dump(qs, f)
+    r = subprocess.run(["node", "--max-old-space-size=8192", os.path.join(HERE, "search_rank.js"),
+                        os.path.join(d, "ref-index.json"), os.path.join(d, "ref-queries.json")],
+                       capture_output=True, text=True, timeout=3000)
+    if r.returncode != 0:
+        raise AssertionError(r.stderr[-2000:])
+    return {q: [tuple(x) for x in rows] for q, rows in json.loads(r.stdout).items()}
+
+
+def differ(want, got_for):
+    """The queries whose rows differ: (query, want, got), first rows only."""
+    out = []
+    for q, rows in want.items():
+        got = got_for(q)
+        if got != rows:
+            i = next((k for k, (a, b) in enumerate(zip(rows, got)) if a != b), min(len(rows), len(got)))
+            out.append((q, len(rows), len(got), i, rows[i:i + 2], got[i:i + 2]))
+    return out
+
+
+def worker_rows(base, q):
+    with urllib.request.urlopen(base.rstrip("/") + "/search?q=" + urllib.parse.quote(q, safe=""), timeout=60) as r:
+        return [tuple(x) for x in json.load(r)["rows"]]
+
+
+def xo_path():
+    return os.environ.get("PKGSITE_XO") or shutil.which("xo")
+
+
+def worker_answers(pkgs, qs, d, **limits):
+    """the rows the Worker built with pkgs packed into it answers for qs,
+    run under node"""
+    d = tempfile.mkdtemp(dir=d)
+    wd = os.path.join(d, "worker")
+    shutil.copytree(os.path.join(os.path.dirname(HERE), "worker"), wd,
+                    ignore=shutil.ignore_patterns("search.bin", "core.wasm", ".wrangler"))
+    with open(os.path.join(wd, "search.bin"), "wb") as f:
+        f.write(searchpack.pack(pkgs, **limits))
+    comp = os.path.join(d, "search.wasm")
+    r = subprocess.run([xo_path(), "build", "--targets=wasip2/wasm", "-o", comp, "."], cwd=wd,
+                       capture_output=True, text=True, timeout=1200)
+    if r.returncode != 0:
+        raise AssertionError("xo build: " + (r.stdout + r.stderr)[-2000:])
+    # the component's first section is its core module: after the 8 byte
+    # header and the section id, a LEB128 size, then the module
+    with open(comp, "rb") as f:
+        b = f.read()
+    i, n, sh = 9, 0, 0
+    while True:
+        c = b[i]
+        i += 1
+        n |= (c & 127) << sh
+        sh += 7
+        if c < 128:
+            break
+    core = os.path.join(d, "core.wasm")
+    with open(core, "wb") as f:
+        f.write(b[i:i + n])
+    qf = os.path.join(d, "worker-queries.json")
+    with open(qf, "w", encoding="utf-8") as f:
+        json.dump(qs, f)
+    r = subprocess.run(["node", os.path.join(HERE, "worker_run.mjs"), os.path.join(wd, "worker.mjs"), core, qf],
+                       capture_output=True, text=True, timeout=3000)
+    if r.returncode != 0:
+        raise AssertionError(r.stderr[-2000:])
+    return {q: [tuple(x) for x in rows] for q, rows in json.loads(r.stdout).items()}
+
+
+def tie_fixture():
+    pkgs = fixture()
+    # ties the fixture may miss: equal names in one package, an equal
+    # path's name in two, a symbol that is a whole dotted name
+    pkgs[5]["symbols"] = ["Get", "get", "Get", "Map.get", "List.get", "a.get.b", "Get.Get"] + pkgs[5]["symbols"]
+    pkgs[6]["path"] = pkgs[6]["module"] + "/get"
+    pkgs[7]["path"] = pkgs[7]["module"] + "/GET"
+    pkgs[8]["summary"] = "Package get gets `get`."
+    return pkgs
+
+
+class SearchPackTest(unittest.TestCase):
+    def test_pack_layout(self):
+        pkgs = tie_fixture()
+        b = searchpack.pack(pkgs)
+        self.assertEqual(b[:8], searchpack.MAGIC)
+        npkg, nsym = struct.unpack_from("<2I", b, 8)
+        self.assertEqual(npkg, len(pkgs))
+        secs = struct.unpack_from("<33I", b, 40)
+        self.assertEqual(list(secs), sorted(secs))
+        self.assertTrue(all(o % 4 == 0 and o <= len(b) for o in secs))
+
+        def u32(at):
+            return struct.unpack_from("<I", b, at)[0]
+        # symbols are numbered in rank order (length, then path); a name its
+        # package repeats is left out
+        ent, dlow, sym, sparts, owners = secs[2], secs[3], secs[6], secs[7], secs[8]
+        paths = sorted((p["path"] for p in pkgs), key=lambda x: x.encode("utf-16-be"))
+        got = []
+        for i in range(nsym):
+            parts = []
+            for j in range(u32(sym + 4 * i), u32(sym + 4 * i + 4)):
+                k = u32(sparts + 4 * j)
+                parts.append(b[dlow + u32(ent + 4 * k):dlow + u32(ent + 4 * k + 4)].decode())
+            got.append((len(".".join(parts)), paths[u32(owners + 4 * i)].encode("utf-16-be")))
+        self.assertEqual(got, sorted(got))
+        self.assertEqual(nsym, sum(len(set(p.get("symbols") or [])) for p in pkgs))
+
+    def test_pack_refuses_a_name_that_is_not_ascii(self):
+        pkgs = fixture()
+        pkgs[0]["symbols"] = ["caf\u00e9"]
+        with self.assertRaises(ValueError):
+            searchpack.pack(pkgs)
+
+    @unittest.skipUnless(shutil.which("node") and xo_path(), "needs node and xo (PKGSITE_XO or on PATH)")
+    def test_worker_ranks_as_the_single_index(self):
+        pkgs = tie_fixture()
+        qs = sorted(set(queries(pkgs) + EDGE))
+        with tempfile.TemporaryDirectory() as d:
+            want = reference(pkgs, qs, d)
+            self.assertGreater(sum(1 for rows in want.values() if len(rows) == 50), 5,
+                               "few queries reach the 50 row limit")
+            self.assertEqual(set(r[4] for rows in want.values() for r in rows), set(range(12)) - {10},
+                             "a tier or case was not taken")
+            # tiny limits, so the fixture takes the paths the live index
+            # takes: a short walk, cut and whole hot lists, merges past them
+            got = worker_answers(pkgs, qs, d, walk=8, hotn=2, hotmin=4, hotmax=8, trin=2, trimax=4)
+            # and the limits the live index is packed with
+            got2 = worker_answers(pkgs, qs, d)
+        self.assertEqual(differ(want, lambda q: got[q]), [])
+        self.assertEqual(differ(want, lambda q: got2[q]), [])
+
+
+@unittest.skipUnless(shutil.which("node") and os.environ.get("PKGSITE_SEARCH_URL"), "needs node and PKGSITE_SEARCH_URL")
+class SearchWorkerTest(unittest.TestCase):
+    def test_worker_ranks_as_the_single_index(self):
+        # the Worker holds the index of PKGSITE_SEARCH_INDEX packed into
+        # it, or else the fixture's
+        if os.environ.get("PKGSITE_SEARCH_INDEX"):
+            with open(os.environ["PKGSITE_SEARCH_INDEX"], encoding="utf-8") as f:
+                pkgs = json.load(f)["packages"]
+        else:
+            pkgs = fixture()
+        qs = sorted(set(queries(pkgs, 1219) + TYPICAL + EDGE))
+        with tempfile.TemporaryDirectory() as d:
+            want = reference(pkgs, qs, d)
+        base = os.environ["PKGSITE_SEARCH_URL"]
+        self.assertEqual(differ(want, lambda q: worker_rows(base, q))[:3], [])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
