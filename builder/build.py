@@ -24,6 +24,7 @@ version lists and search index cover everything. The new position goes to
 """
 
 import argparse
+import copy
 import datetime
 import fnmatch
 import http.client
@@ -517,8 +518,11 @@ def parse_std_synopses(text):
     return out
 
 
-def build_std(tool, site, catalog, status=None, synopses=None):
-    """Renders the xo's std and records it in catalog["std"]. status maps a
+def build_std(tool, site, catalog, status=None, synopses=None, pages_only=False):
+    """Renders the xo's std and records it in catalog["std"]. With
+    pages_only (an older release's backfill, task #2445) it writes only
+    std/NAME@vVERSION/ pages: no std/NAME/ redirect to the latest, and the
+    catalog is left as it was. status maps a
     module name (no `std/`) to its coverage level; a module it does not
     name keeps the level the catalog had. synopses maps a module name to
     main's summary line: a release cut before the one-line summaries
@@ -528,6 +532,8 @@ def build_std(tool, site, catalog, status=None, synopses=None):
     if not ver:
         raise RuntimeError("xo version: no answer")
     v = "v" + ver
+    if pages_only:
+        catalog = copy.deepcopy(catalog)
     std = catalog.setdefault("std", {})
     old = {m["path"]: m.get("status", "") for m in std.get("modules", [])}
     status = status or {}
@@ -567,7 +573,8 @@ def build_std(tool, site, catalog, status=None, synopses=None):
                              "Xo's standard library is licensed under MIT No Attribution (MIT-0).",
                              render.generated_line("Xo %s" % v))
         write(site, render.href(name, v)[1:], render.page("%s (Xo %s)" % (name, ver), body, summary, foot=foot))
-        write(site, render.href(name)[1:], render.redirect(render.href(name, v)))
+        if not pages_only:
+            write(site, render.href(name)[1:], render.redirect(render.href(name, v)))
         entry = {"path": name, "summary": summary, "symbols": _symbol_names(entries[0])}
         st = status.get(name[len("std/"):], old.get(name, ""))
         if st:
@@ -783,6 +790,8 @@ def main(argv=None):
     ap.add_argument("--sandbox", choices=["none", "unshare"], default="none", help="run xo doc with no network (unshare)")
     ap.add_argument("--module", action="append", default=[], help="path@version to build instead of the feed")
     ap.add_argument("--std", action="store_true", help="render the xo's std")
+    ap.add_argument("--std-pages-only", action="store_true",
+                    help="render only the xo's versioned std pages (an older release's backfill): no catalog, home, std index, search or latest redirect")
     ap.add_argument("--search-pack", default=None, help="write the search Worker's packed index (builder/searchpack.py) to this path, outside the site")
     ap.add_argument("--std-synopses", default="", help="with --std: main's summary line per module as a JSON object, shown where the release's first sentence is over %d characters (pkgsite-std.sh)" % SYNOPSIS_MAX)
     ap.add_argument("--std-status", default="", help="with --std: each module's coverage status, `xml=Proven term/vt=Solid` (release-all.sh)")
@@ -801,11 +810,15 @@ def main(argv=None):
                     help="fold the shards' catalog parts in --site into --catalog and write the catalog wide pages")
     a = ap.parse_args(argv)
     if a.rebuild or a.finish_parts:
+        if a.std_pages_only:
+            ap.error("--std-pages-only takes no --rebuild or --finish-parts")
         return main_rebuild(ap, a)
+    if a.std_pages_only and (a.std or a.module or a.merge_catalog):
+        ap.error("--std-pages-only renders one release's std pages alone: no --std, --module or --merge-catalog")
     if not a.xo or not a.work:
         ap.error("--xo and --work are required")
 
-    fetching = not (a.std and not a.module and a.feed == "none")
+    fetching = not ((a.std or a.std_pages_only) and not a.module and a.feed == "none")
     if fetching and not a.sumdb and not a.no_verify:
         ap.error("--sumdb (or XO_SUMDB) is required: versions are checked against the checksum log; --no-verify is for local tests")
     if a.sumdb and a.sumdb.strip() in ("off", ""):
@@ -841,7 +854,7 @@ def main(argv=None):
             if not paths.valid_path(p) or not paths.valid_version(v):
                 ap.error("--module %r: want <path>@<version>" % m)
             todo.append((p, v, ""))
-    elif a.std or a.feed == "none":
+    elif a.std or a.std_pages_only or a.feed == "none":
         todo = []
     else:
         todo = read_feed(a.feed, since)
@@ -860,11 +873,17 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
         build_std(tool, a.site, catalog, status, synopses)
-    try:
-        finish(a.site, catalog, touched, before, a.allow_shrink, a.search_pack)
-    except CatalogError as e:
-        print("::error::%s; nothing published" % e)
-        return 1
+    if a.std_pages_only:
+        # an older release's std pages beside the latest: no catalog.json,
+        # home page, std index, search pack or latest redirect is written,
+        # so publishing them changes nothing the latest release's run wrote
+        build_std(tool, a.site, catalog, None, parse_std_synopses(a.std_synopses), pages_only=True)
+    else:
+        try:
+            finish(a.site, catalog, touched, before, a.allow_shrink, a.search_pack)
+        except CatalogError as e:
+            print("::error::%s; nothing published" % e)
+            return 1
     if a.advance and not a.module:
         os.makedirs(a.state, exist_ok=True)
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

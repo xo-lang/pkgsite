@@ -61,6 +61,45 @@ class StdIndexTest(unittest.TestCase):
         self.assertIn("<code>a/<wbr>b</code>", html)
         self.assertNotIn("bcrypt/<wbr>", html)  # the row's link keeps its href
 
+    def test_pages_only_writes_versioned_pages_alone(self):
+        # task #2445: an older release's std pages beside the latest: no
+        # std/NAME/ redirect, and the catalog's std stays the latest's
+        cat = {"schema": 1, "modules": {}, "std": {"version": "v0.64.1", "modules": [{"path": "std/xml", "summary": "XML.", "status": "Proven"}]}}
+        want = json.dumps(cat, sort_keys=True)
+        build.build_std(FakeStd("0.61.0"), self.site, cat, pages_only=True)
+        self.assertEqual(json.dumps(cat, sort_keys=True), want, "pages_only changed the catalog")
+        files = sorted(os.path.relpath(os.path.join(r, f), self.site) for r, _, fs in os.walk(self.site) for f in fs)
+        self.assertEqual(files, ["std/term/vt@v0.61.0/index.html", "std/term@v0.61.0/index.html", "std/xml@v0.61.0/index.html"])
+        self.assertIn("Xo 0.61.0", read(self.site, "std/xml@v0.61.0/index.html"))
+
+    def test_main_std_pages_only(self):
+        # the build with --std-pages-only writes those pages and nothing the
+        # latest release's run owns: no catalog.json, home page, std index
+        # or search pack; the feed position is kept
+        cat = {"schema": 1, "modules": {}, "std": {"version": "v0.64.1", "modules": []}}
+        cp, state = os.path.join(self.tmp.name, "catalog.json"), os.path.join(self.tmp.name, "state")
+        with open(cp, "w") as f:
+            json.dump(cat, f)
+        os.makedirs(state)
+        with open(os.path.join(state, "position.json"), "w") as f:
+            json.dump({"since": "2026-12-18T00:00:00Z"}, f)
+        saved = build.xotool.Tool
+        build.xotool.Tool = lambda *a, **k: FakeStd("0.61.0")
+        try:
+            rc = build.main(["--xo", "xo", "--work", self.tmp.name, "--site", self.site, "--state", state, "--catalog", cp,
+                             "--feed", "none", "--no-verify", "--advance", "--std-pages-only",
+                             "--search-pack", os.path.join(self.tmp.name, "search.bin")])
+        finally:
+            build.xotool.Tool = saved
+        self.assertEqual(rc, 0)
+        files = sorted(os.path.relpath(os.path.join(r, f), self.site) for r, _, fs in os.walk(self.site) for f in fs)
+        self.assertEqual(files, ["std/term/vt@v0.61.0/index.html", "std/term@v0.61.0/index.html", "std/xml@v0.61.0/index.html"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "search.bin")))
+        with open(os.path.join(state, "position.json")) as f:
+            self.assertEqual(json.load(f)["since"], "2026-12-18T00:00:00Z")
+        with self.assertRaises(SystemExit):
+            build.main(["--xo", "xo", "--work", self.tmp.name, "--site", self.site, "--std", "--std-pages-only", "--no-verify"])
+
     def test_long_synopsis_from_main(self):
         # a release cut before the one-line summaries (0.63.2, 0.64.1): a
         # first sentence over the limit takes main's summary line when one
