@@ -77,6 +77,7 @@ PORT_NOTICES = {
     "github.com/xo-lang/azure": "A community Azure SDK for the Xo language. Not affiliated with or endorsed by Microsoft. Microsoft and Azure are trademarks of the Microsoft group of companies.",
     "github.com/xo-lang/gcp": "A community Google Cloud SDK for the Xo language. Not affiliated with or endorsed by Google. Google Cloud is a trademark of Google LLC.",
     "github.com/xo-lang/openai": "A community library for the Xo language. Not affiliated with or endorsed by OpenAI or Microsoft. OpenAI is a trademark of OpenAI; Azure is a trademark of the Microsoft group of companies.",
+    "github.com/xo-lang/ports": "A community Xo port of a Go library from xo-lang/ports. Independent port, not affiliated with or endorsed by the upstream authors.",
 }
 
 # What the footer says about the build: the xo release that rendered the

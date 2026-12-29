@@ -235,6 +235,25 @@ class RebuildTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build.main(["--site", site, "--catalog", self.catfile, "--rebuild", "aws", "--stage", "full"])
 
+    def test_rebuild_selectors_x_and_ports(self):
+        cat = {
+            "modules": {
+                "github.com/xo-lang/x/yaml": {"builds": {"v0.1.0": {"renderer": 1}}},
+                "github.com/xo-lang/x/sys/windows": {"builds": {"v0.1.0": {"renderer": 1}}},
+                "github.com/xo-lang/ports/chi": {"builds": {"v0.1.0": {"renderer": 1}}},
+                "github.com/xo-lang/aws/service/s3": {"builds": {"v0.1.0": {"renderer": 1}}},
+            }
+        }
+        self.assertEqual(
+            build.select_versions(cat, "x", "render", False),
+            [("github.com/xo-lang/x/sys/windows", "v0.1.0"), ("github.com/xo-lang/x/yaml", "v0.1.0")],
+        )
+        self.assertEqual(
+            build.select_versions(cat, "ports", "render", False),
+            [("github.com/xo-lang/ports/chi", "v0.1.0")],
+        )
+        self.assertIn("xo-lang/ports", render.PORT_NOTICES["github.com/xo-lang/ports"])
+
 
 if __name__ == "__main__":
     unittest.main()

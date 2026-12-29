@@ -59,7 +59,7 @@ on:
         type: boolean
         default: false
       rebuild:
-        description: "rebuild published versions instead of the feed: all, an SDK (aws, azure, gcp, openai) or a module path pattern"
+        description: "rebuild published versions instead of the feed: all, a repo (aws, azure, gcp, openai, ports, x) or a module path pattern"
         required: false
         default: ""
       stage:

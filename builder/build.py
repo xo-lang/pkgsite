@@ -336,8 +336,8 @@ def build_version(tool, site, catalog, path, version):
     return True
 
 
-# The SDK repositories a --rebuild may name by their short name.
-SDKS = ("aws", "azure", "gcp", "openai")
+# The module repositories a --rebuild may name by their short name.
+SDKS = ("aws", "azure", "gcp", "openai", "ports", "x")
 
 
 def select_versions(catalog, selector, stage, stale, xo=""):

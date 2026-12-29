@@ -53,7 +53,7 @@ workflow; never moves the feed position, never overlaps a feed run):
 | rebuild | stage | when |
 | --- | --- | --- |
 | `all` | `render` | a template or style change (bump `RENDERER` first) |
-| `aws`, `azure`, `gcp`, `openai` | `render` or `full` | one SDK's modules |
+| `aws`, `azure`, `gcp`, `openai`, `ports`, `x` | `render` or `full` | one repository's modules |
 | a pattern, e.g. `github.com/xo-lang/gcp/bigquery/*` | either | some modules |
 | `all` | `full` | a new xo whose `xo doc` output changed |
 
